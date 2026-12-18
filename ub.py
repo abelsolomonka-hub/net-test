@@ -32,7 +32,7 @@ CHATS = ["xtracity",             # Man City Xtra (same channel your bot posts to
          -1001928430600,         # goal channel
          -1001204233758]         # my private test channel
 MAIN_CHAT = None                 # filled in at start: the first channel above (its pinned scoreboard is never touched)
-JOBS_CHANNEL = -1005943296582                 # FadeHost: put the id of your private "jobs" channel here, like -1001234567890.
+JOBS_CHANNEL = -1005943296582                # FadeHost: put the id of your private "jobs" channel here, like -1001234567890.
                                  # (On AletCloud the same number goes into the variable JOBS_CHANNEL.)
 SESSION_FILE = "ub_session.txt"  # made by ub_login.py
 EMOJI_FILE = "Emoji.txt"
@@ -61,6 +61,9 @@ BAD_NAMES = ["MessageEntityTextUrl", "MessageEntityUrl", "MessageEntityMention",
              "MessageEntityPre", "MessageEntityEmail"]
 BAD = tuple(getattr(T, n) for n in BAD_NAMES if hasattr(T, n))
 CustomEmoji = T.MessageEntityCustomEmoji
+Blockquote = getattr(T, "MessageEntityBlockquote", None)
+Bold = getattr(T, "MessageEntityBold", None)
+CARD_QUOTE = True                # card posts (yellow / red) are shown as a quote block, in bold
 
 
 # ---------------------------------------------------------------- names -> emoji ids
@@ -301,8 +304,10 @@ def events_pass(text, ents, ev, mid):
     lead = len(text) - len(head)
     marks = []            # replacements: (index in text, length in chars, emoji id)
     adds = []             # insertions:   (index, emoji id, before?)
+    quote = False
 
     if head[:1] in CARD_CHARS:                                  # card posts: yellow / red (second yellow = both)
+        quote = CARD_QUOTE
         i = lead
         while i < len(text) and text[i] in CARD_CHARS:
             key = CARD_CHARS[text[i]]
@@ -359,7 +364,14 @@ def events_pass(text, ents, ev, mid):
     for i, n, d in marks:
         j = _remap(i, by_idx)
         ents.append(CustomEmoji(offset=u16(text2[:j]), length=u16(text2[j:j + n]), document_id=d))
-    ents.sort(key=lambda e: e.offset)
+    if quote and Blockquote is not None and not any(isinstance(e, Blockquote) for e in ents):
+        body = text2.strip()
+        start = u16(text2[:len(text2) - len(text2.lstrip())])
+        if body:
+            ents.append(Blockquote(offset=start, length=u16(body)))
+            if Bold is not None and not any(isinstance(e, Bold) for e in ents):
+                ents.append(Bold(offset=start, length=u16(body)))
+    ents.sort(key=lambda e: (e.offset, -e.length))
     return text2, ents, True
 
 
@@ -852,6 +864,17 @@ async def _run_helper():
             elif cmd == "GO":
                 _PAUSED["on"] = False
                 await reply("HELPER running again.")
+            elif cmd == "BOARDTEST":
+                import ubsub
+                await reply("Board test: 3 boards follow (1, 2 and 3 pairs). Screenshot them please.")
+                for pairs in ([(42, 24)], [(42, 24), (45, 17)], [(42, 24), (45, 17), (9, 13)]):
+                    text, ents = ubsub.build_board(pairs)
+                    try:
+                        await client.send_message(jobs_ent, text, formatting_entities=ents)
+                    except Exception as e:
+                        await reply("Board test failed: %s" % type(e).__name__)
+                        break
+                    await asyncio.sleep(2)
             else:
                 await reply("HELPER online as %s. %s%s%s" % (
                     me.first_name, "PAUSED. " if _PAUSED["on"] else "",
@@ -866,7 +889,7 @@ async def _run_helper():
             if len(seen_ids) > 3000:
                 seen_ids.clear()
             text = m.message.strip()
-            if text.upper() in ("PING", "STATUS", "STOP", "GO"):
+            if text.upper() in ("PING", "STATUS", "STOP", "GO", "BOARDTEST"):
                 asyncio.create_task(command(text.upper()))
                 return
             parsed = _parse_job(text)
