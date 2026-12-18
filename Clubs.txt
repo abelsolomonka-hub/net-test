@@ -1,0 +1,104 @@
+AEK Athens | AEK
+AFC Bournemouth | BOU
+Al Ain | AIN
+Al-Hilal | HIL
+América | AME
+Arsenal | ARS
+Aston Villa | AVL
+Atalanta | ATA
+Atlético Madrid | ATM
+Barcelona | FCB
+Barnsley | BAR
+Basel | BAS
+Bayer Leverkusen | B04
+Bayern Munich | BAY
+Birmingham City | BIR
+Blackburn Rovers | BLB
+Blackpool | BLA
+Bodø/Glimt | BOD
+Borussia Dortmund | BVB
+Borussia Mönchengladbach | BMG
+Brentford | BRE
+Brighton & Hove Albion | BHA
+Bristol City | BRC
+Burnley | BUR
+Burton Albion | BRT
+Cardiff City | CAR
+Celtic | CEL
+Chelsea | CHE
+Cheltenham Town | CHT
+Club Brugge | BRU
+Copenhagen | CPH
+Coventry City | COV
+Crystal Palace | CRY
+Derby County | DER
+Dinamo Zagreb | DZG
+Everton | EVE
+Exeter City | EXE
+Feyenoord | FEY
+Fluminense | FLU
+Fulham | FUL
+Galatasaray | GAL
+Girona | GIR
+Hoffenheim | TSG
+Huddersfield Town | HUD
+Hull City | HUL
+Inter Milan | INT
+Ipswich Town | IPS
+Juventus | JUV
+K-League All Stars | KLA
+Kitchee | KIT
+Leeds United | LEE
+Leicester City | LEI
+Leyton Orient | LEY
+Liverpool | LIV
+Luton Town | LUT
+Lyon | OL
+Manchester United | MUN
+Marseille | OM
+Melbourne City | MCY
+Middlesbrough | MID
+Monaco | ASM
+Napoli | NAP
+Newcastle United | NEW
+Newport County | NWP
+Norwich City | NOR
+Nottingham Forest | NFO
+Olympiacos | OLY
+Oxford United | OXF
+Paris Saint-Germain | PSG
+Peterborough United | PET
+Plymouth Argyle | PLY
+Port Vale | PVL
+Porto | POR
+Preston North End | PNE
+RB Leipzig | RBL
+Real Madrid | RMA
+Red Star Belgrade | RSB
+Rotherham United | ROT
+Salford City | SAL
+Sevilla | SEV
+Shakhtar Donetsk | SHK
+Sheffield United | SHU
+Sheffield Wednesday | SHW
+Slovan Bratislava | SLO
+Southampton | SOU
+Sparta Prague | SPA
+Sporting CP | SCP
+Steaua București | FCSB
+Stoke City | STK
+Sunderland | SUN
+Swansea City | SWA
+Swindon Town | SWI
+Tottenham Hotspur | TOT
+Urawa Red Diamonds | URA
+Villarreal | VIL
+Watford | WAT
+West Bromwich Albion | WBA
+West Ham United | WHU
+Wigan Athletic | WIG
+Wolverhampton Wanderers | WOL
+Wycombe Wanderers | WYC
+Wydad AC | WAC
+Yokohama F. Marinos | YFM
+Young Boys | YB
