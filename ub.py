@@ -32,7 +32,7 @@ CHATS = ["xtracity",             # Man City Xtra (same channel your bot posts to
          -1001928430600,         # goal channel
          -1001204233758]         # my private test channel
 MAIN_CHAT = None                 # filled in at start: the first channel above (its pinned scoreboard is never touched)
-JOBS_CHANNEL = -1005943296582                # FadeHost: put the id of your private "jobs" channel here, like -1001234567890.
+JOBS_CHANNEL = -1005943296582                 # FadeHost: put the id of your private "jobs" channel here, like -1001234567890.
                                  # (On AletCloud the same number goes into the variable JOBS_CHANNEL.)
 SESSION_FILE = "ub_session.txt"  # made by ub_login.py
 EMOJI_FILE = "Emoji.txt"
@@ -466,7 +466,7 @@ async def enhance(client, chat, mid, bot=None):
         return "already has emoji"
     if text.lstrip().startswith("/"):
         return "command"
-    if chat == MAIN_CHAT and mid in board_ids():
+    if mid in board_ids():
         return "scoreboard"
     tbl = load_table()
     ev = load_events()
@@ -726,7 +726,7 @@ async def _run_bot_side(bot):
         def order_fn(chat, mid, delay=None):
             if chat not in allowed or not mid:
                 return
-            if chat == main_id and mid in board_ids():           # the live scoreboard is never touched
+            if mid in board_ids():                               # the live scoreboard is never touched
                 return
             t = pending.pop((chat, mid), None)
             if t:
@@ -878,7 +878,7 @@ async def _run_helper():
             if chat not in ok_set:
                 return
             try:
-                if chat == MAIN_CHAT and mid in {int(x) for x in ctx.get("b", [])}:
+                if mid in {int(x) for x in ctx.get("b", [])}:
                     return                                       # the live scoreboard is never touched
             except Exception:
                 pass
