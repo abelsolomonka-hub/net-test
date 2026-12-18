@@ -25,8 +25,8 @@ import ub_guard
 log = logging.getLogger("emojihelper")
 
 # ============ CONFIG: FILL IN API_ID AND API_HASH ============
-API_ID = 1234567                 # number from my.telegram.org (spare account)
-API_HASH = "X"                    # long text from my.telegram.org
+API_ID = 37424514                       # number from my.telegram.org (spare account)
+API_HASH = "9376199c6b1f1d5241ecbfc1533b57cc"                    # long text from my.telegram.org
 OWNER_ID = 536042685
 CHATS = ["xtracity",             # Man City Xtra (same channel your bot posts to)
          -1001928430600,         # goal channel
