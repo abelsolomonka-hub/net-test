@@ -20,7 +20,7 @@ log = logging.getLogger("emojihelper")
 
 BOARD_FB = "\U0001F522"          # the character under each board tile
 CP_FILE = "CP.txt"
-BOARD_DUMMY = True               # TEST: one extra blank row at the bottom of every board (True = on, False = off)
+BOARD_DUMMY = True               # the referee row under the boards (True = on, False = off)
 BOARD_IDS = {
     "r9_t": 5845888696779285704,
     "r9_b": 5846176691516350661,
@@ -115,9 +115,16 @@ def sub_entry(mid):
     return None
 
 
+REF_IDS = [5848476861251723519, 5850627420096309415, 5848486022416966158, 5850689417949225431]   # referee, left to right
+
+
 def dummy_row(width):
-    """The extra bottom row for the test: blank dark tiles (later this becomes the referee)."""
-    return [BOARD_IDS["r_blank_t"]] * width if BOARD_DUMMY else None
+    """The extra bottom row: the referee (4 tiles wide) under the sub board; blank dark tiles for narrower boards."""
+    if not BOARD_DUMMY:
+        return None
+    if width == 4:
+        return list(REF_IDS)
+    return [BOARD_IDS["r_blank_t"]] * width
 
 
 def board_tiles(off_n, on_n):
