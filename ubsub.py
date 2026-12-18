@@ -20,7 +20,7 @@ log = logging.getLogger("emojihelper")
 
 BOARD_FB = "\U0001F522"          # the character under each board tile
 CP_FILE = "CP.txt"
-BOARD_DUMMY = True               # the referee row under the boards (True = on, False = off)
+BOARD_DUMMY = True               # the plain dark row under the boards that keeps the digits joined (True = on)
 BOARD_IDS = {
     "r9_t": 5845888696779285704,
     "r9_b": 5846176691516350661,
@@ -115,15 +115,20 @@ def sub_entry(mid):
     return None
 
 
-REF_IDS = [5848476861251723519, 5850627420096309415, 5848486022416966158, 5850689417949225431]   # referee, left to right
+FRAME_IDS = [                    # the 4 animated Poznan tiles under the board, left to right. None = plain dark strip
+    5850697672876368179,
+    5850358439179461771,
+    5850449629925090952,
+    5848278601266373403,
+]
 
 
 def dummy_row(width):
-    """The extra bottom row: the referee (4 tiles wide) under the sub board; blank dark tiles for narrower boards."""
+    """The extra bottom row that holds the board's digit rows together: plain dark tiles (or the animated strip)."""
     if not BOARD_DUMMY:
         return None
-    if width == 4:
-        return list(REF_IDS)
+    if FRAME_IDS and width == len(FRAME_IDS):
+        return list(FRAME_IDS)
     return [BOARD_IDS["r_blank_t"]] * width
 
 
