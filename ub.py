@@ -36,6 +36,7 @@ JOBS_CHANNEL = -1005943296582                # FadeHost: put the id of your priv
                                  # (On AletCloud the same number goes into the variable JOBS_CHANNEL.)
 SESSION_FILE = "ub_session.txt"  # made by ub_login.py
 EMOJI_FILE = "Emoji.txt"
+CLUBS_FILE = "Clubs.txt"         # lines like  Liverpool | LIV  (the goal post writes the short code)
 OFF_FILE = "ub_off.txt"          # create a file with this name to pause the helper
 MAIN_DB = "bot.db"
 #
@@ -83,7 +84,7 @@ def u16(s):
     return len(s.encode("utf-16-le")) // 2
 
 
-_tbl = {"mtime": None, "alias": {}, "rx": None, "firsts": set(), "path": None}
+_tbl = {"mtime": None, "alias": {}, "rx": None, "firsts": set(), "path": None, "codes": {}}
 
 
 def emoji_path():
@@ -97,6 +98,50 @@ def emoji_path():
     except OSError:
         pass
     return None
+
+
+def load_codes(alias):
+    """Clubs.txt (Name | CODE) -> {CODE: emoji id}, using the club's emoji from Emoji.txt. MCI = Man City."""
+    codes = {}
+    path = None
+    try:
+        for n in os.listdir("."):
+            if n.lower() == CLUBS_FILE.lower():
+                path = n
+    except OSError:
+        pass
+
+    def emoji_for(name):
+        words = norm(name).split()
+        while words:                                   # "Newcastle United" -> "Newcastle United", then "Newcastle"
+            k = " ".join(words)
+            if k in alias:
+                return alias[k]
+            if k.upper() in alias:
+                return alias[k.upper()]
+            words = words[:-1]
+            if words == ["Manchester"]:
+                break
+        return None
+
+    if path:
+        try:
+            with open(path, encoding="utf-8-sig") as f:
+                for line in f:
+                    if "|" not in line:
+                        continue
+                    nm, code = line.rsplit("|", 1)
+                    code = code.strip().upper()
+                    doc = emoji_for(nm.strip())
+                    if code and doc:
+                        codes[code] = doc
+        except OSError:
+            pass
+    for nm in ("Man City", "Manchester City", "City"):   # City is not in Clubs.txt: MCI is built in
+        if nm in alias:
+            codes.setdefault("MCI", alias[nm])
+            break
+    return codes
 
 
 def load_table():
@@ -131,7 +176,7 @@ def load_table():
     rx = None
     if keys:
         rx = re.compile(r"(?<!\w)(?:" + "|".join(re.escape(k) for k in keys) + r")(?!\w)")
-    _tbl.update(mtime=mt, alias=alias, rx=rx, firsts=firsts, path=path)
+    _tbl.update(mtime=mt, alias=alias, rx=rx, firsts=firsts, path=path, codes=load_codes(alias))
     log.info("Emoji helper: %d names loaded from %s", len(alias), path)
     return _tbl
 
@@ -205,6 +250,15 @@ def apply_marks(text, entities, tbl):
             for m in tbl["rx"].finditer(nt, max(0, i - 40), i):
                 if m.end() == i and not (m.group(0) == "City" and re.search(r"[A-Z][\w'-]*\s+$", nt[:m.start()])):
                     doc = tbl["alias"][m.group(0)]
+        if not doc:                                    # a short club code:  diamond LIV ... MCI diamond
+            codes = tbl.get("codes") or {}
+            m2 = re.match(r"\s*([A-Z0-9]{2,5})(?!\w)", text[i + 1:])
+            if m2 and m2.group(1) in codes:
+                doc = codes[m2.group(1)]
+            else:
+                m2 = re.search(r"(?<!\w)([A-Z0-9]{2,5})\s*$", text[max(0, i - 12):i])
+                if m2 and m2.group(1) in codes:
+                    doc = codes[m2.group(1)]
         (keep if doc else kill).append((i, doc))
     n = u16(PH)
     for i, _ in sorted(kill, reverse=True):            # take out the unused diamonds, right to left
