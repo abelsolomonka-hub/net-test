@@ -64,7 +64,7 @@ BAD = tuple(getattr(T, n) for n in BAD_NAMES if hasattr(T, n))
 CustomEmoji = T.MessageEntityCustomEmoji
 Blockquote = getattr(T, "MessageEntityBlockquote", None)
 Bold = getattr(T, "MessageEntityBold", None)
-CARD_QUOTE = True                # card posts (yellow / red) are shown as a quote block, in bold
+CARD_QUOTE = False                # card posts (yellow / red) are shown as a quote block, in bold
 
 
 # ---------------------------------------------------------------- names -> emoji ids
