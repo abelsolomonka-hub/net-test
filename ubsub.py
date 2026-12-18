@@ -20,6 +20,7 @@ log = logging.getLogger("emojihelper")
 
 BOARD_FB = "\U0001F522"          # the character under each board tile
 CP_FILE = "CP.txt"
+BOARD_DUMMY = True               # TEST: one extra blank row at the bottom of every board (True = on, False = off)
 BOARD_IDS = {
     "r9_t": 5845888696779285704,
     "r9_b": 5846176691516350661,
@@ -114,6 +115,11 @@ def sub_entry(mid):
     return None
 
 
+def dummy_row(width):
+    """The extra bottom row for the test: blank dark tiles (later this becomes the referee)."""
+    return [BOARD_IDS["r_blank_t"]] * width if BOARD_DUMMY else None
+
+
 def board_tiles(off_n, on_n):
     """Two rows of four emoji ids: red tens, red ones, green tens, green ones (top row, bottom row)."""
     def pair(c, n):
@@ -138,6 +144,25 @@ def sub_markup(entry):
     return InlineKeyboardMarkup(rows)
 
 
+def build_board(pairs):
+    """pairs = [(shirt number off, shirt number on), ...] -> (text, entities) of the LED board."""
+    lines, ents, pos = [], [], 0
+    for off_n, on_n in pairs:
+        for row in board_tiles(off_n, on_n):
+            for did in row:
+                ents.append(ub.CustomEmoji(offset=pos, length=ub.u16(BOARD_FB), document_id=did))
+                pos += ub.u16(BOARD_FB)
+            lines.append(BOARD_FB * 4)
+            pos += 1
+    dm = dummy_row(4)
+    if dm:
+        for did in dm:
+            ents.append(ub.CustomEmoji(offset=pos, length=ub.u16(BOARD_FB), document_id=did))
+            pos += ub.u16(BOARD_FB)
+        lines.append(BOARD_FB * 4)
+    return "\n".join(lines), ents
+
+
 async def _sub_board_edit(client, bot, chat, mid, msg):
     entry = sub_entry(mid)
     if not entry:
@@ -159,6 +184,12 @@ async def _sub_board_edit(client, bot, chat, mid, msg):
                 pos += ub.u16(BOARD_FB)
             lines.append(BOARD_FB * 4)
             pos += 1                           # the new line
+    dm = dummy_row(4)
+    if dm:
+        for did in dm:
+            ents.append(ub.CustomEmoji(offset=pos, length=ub.u16(BOARD_FB), document_id=did))
+            pos += ub.u16(BOARD_FB)
+        lines.append(BOARD_FB * 4)
     peer = await client.get_input_entity(chat)
     res = await ub_guard.ub_edit(client, EditMessageRequest(peer=peer, id=mid, message="\n".join(lines), entities=ents,
                                                             reply_markup=msg.reply_markup, no_webpage=True))
@@ -212,6 +243,12 @@ async def added_board_edit(client, bot, chat, mid, msg):
                 pos += ub.u16(BOARD_FB)
             lines.append(BOARD_FB * len(row))
             pos += 1
+        dm = dummy_row(len(top))
+        if dm:
+            for did in dm:
+                ents.append(ub.CustomEmoji(offset=pos, length=ub.u16(BOARD_FB), document_id=did))
+                pos += ub.u16(BOARD_FB)
+            lines.append(BOARD_FB * len(top))
         peer = await client.get_input_entity(chat)
         res = await ub_guard.ub_edit(client, EditMessageRequest(peer=peer, id=mid, message="\n".join(lines), entities=ents,
                                                                 reply_markup=msg.reply_markup, no_webpage=True))
