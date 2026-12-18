@@ -1,0 +1,59 @@
+Gianluigi Donnarumma, Donnarumma, Gigio | 5839134465569334125
+Marcus Bettinelli, Bettinelli | 5839238043000644866
+Gerónimo Rulli, Rulli | 5841177182080083823
+Rúben Dias, Dias | 5839375439004441949
+Marc Guéhi, Guéhi | 5839158637645275310
+Rayan Aït-Nouri, Aït-Nouri | 5841544908590031335
+Vitor Reis, Reis | 5841197686253954971
+Joško Gvardiol, Gvardiol | 5841278569078071816
+Nico O'Reilly, O'Reilly | 5839009748308992340
+Abdukodir Khusanov, Khusanov | 5839100685651551100
+Rico Lewis, Lewis | 5839377285840380015
+Elliot Anderson, Anderson | 5838966923190083757
+Mateo Kovačić, Kovačić | 5841559447054330153
+Rayan Cherki, Cherki | 5839451305306762019
+Enzo Fernández, Fernández, Enzo | 5841428343177619793
+Matheus Nunes, Nunes | 5839211388433607358
+Ayyoub Bouaddi, Bouaddi | 5839074971682349264
+Phil Foden, Foden | 5839300680803688506
+Iliman Ndiaye, Ndiaye | 5839093409976951583
+Erling Haaland, Haaland, Erling | 5839353345692672784
+Jérémy Doku, Doku | 5839098332009479634
+Allan | 5839235715128369991
+Antoine Semenyo, Semenyo | 5839258822052422002
+Man City, Manchester City, City | 5841431250870477692
+Arsenal | 5841495039724757770
+Manchester United, Man United, Man Utd | 5841351446083151156
+Aston Villa, Villa | 5838984150303909266
+Liverpool | 5839454238769422615
+Bournemouth, AFC Bournemouth | 5838938799744229488
+Sunderland | 5838938799744229488
+Brighton, Brighton & Hove Albion | 5841278624912646935
+Brentford | 5839274391308870535
+Chelsea | 5839376160558948597
+Everton | 5839079039016379243
+Leeds United, Leeds | 5839341019136533343
+Crystal Palace, Palace | 5839096021317067067
+Newcastle United, Newcastle | 5839211079195958868
+Fulham | 5839441847788774877
+Nottingham Forest, Forest | 5839291489573676144
+Tottenham Hotspur, Tottenham, Spurs | 5838955575886487599
+Coventry City, Coventry | 5839034294047088766
+Hull City, Hull | 5839360767396159309
+Ipswich Town, Ipswich | 5839306118232285920
+Bayern Munich, Bayern | 5839337849450668746
+Borussia Dortmund, Dortmund, BVB | 5839309945048145602
+Napoli | 5839292988517263435
+Inter Milan, Inter | 5839222950485565638
+Paris Saint-Germain, PSG | 5839455458540137213
+Lille, LOSC | 5839455458540137213
+Lyon, Olympique Lyonnais | 5838988264882578086
+Bundesliga | 5839016633141568251
+Barcelona, Barca, FC Barcelona | 5841499351871923038
+Real Madrid, Madrid | 5839352022842745769
+Premier League, PL | 5843785021797705755
+Champions League, UCL | 5841729648018334035
+Carabao, Carabao Cup, League Cup | 5841524666409164927
+FA Cup | 5841314157177086460
+Ballon d’Or | 5841230559933637192
+Community Shield | 5841664738177589006

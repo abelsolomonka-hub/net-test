@@ -1,0 +1,25 @@
+1 | Gianluigi Donnarumma | Donnarumma | 🇮🇹
+3 | Rúben Dias | Dias | 🇵🇹
+5 | Elliot Anderson | Anderson | 🏴󠁧󠁢󠁥󠁮󠁧󠁿
+6 | Marc Guéhi | Guéhi | 🏴󠁧󠁢󠁥󠁮󠁧󠁿
+7 | Iliman Ndiaye | Ndiaye | 🇸🇳
+8 | Mateo Kovačić | Kovačić | 🇭🇷
+9 | Erling Haaland | Haaland | 🇳🇴
+10 | Rayan Cherki | Cherki | 🇫🇷
+11 | Jérémy Doku | Doku | 🇧🇪
+13 | Marcus Bettinelli | Bettinelli | 🏴󠁧󠁢󠁥󠁮󠁧󠁿
+17 | Enzo Fernández | Enzo | 🇦🇷
+21 | Rayan Aït-Nouri | Aït-Nouri | 🇩🇿
+22 | Vitor Reis | Reis | 🇧🇷
+24 | Joško Gvardiol | Gvardiol | 🇭🇷
+27 | Matheus Nunes | Nunes | 🇵🇹
+28 | Gerónimo Rulli | Rulli | 🇦🇷
+32 | Ayyoub Bouaddi | Bouaddi | 🇲🇦
+33 | Nico O'Reilly | O'Reilly | 🏴󠁧󠁢󠁥󠁮󠁧󠁿
+37 | Allan | Allan | 🇧🇷
+42 | Antoine Semenyo | Semenyo | 🇬🇭
+45 | Abdukodir Khusanov | Khusanov | 🇺🇿
+47 | Phil Foden | Foden | 🏴󠁧󠁢󠁥󠁮󠁧󠁿
+56 | Ryan McAidoo | McAidoo | 🏴󠁧󠁢󠁥󠁮󠁧󠁿
+82 | Rico Lewis | Lewis | 🏴󠁧󠁢󠁥󠁮󠁧󠁿
+97 | Josh Wilson-Esbrand | Wilson-Esbrand | 🏴󠁧󠁢󠁥󠁮󠁧󠁿
