@@ -32,7 +32,7 @@ CHATS = ["xtracity",             # Man City Xtra (same channel your bot posts to
          -1001928430600,         # goal channel
          -1001204233758]         # my private test channel
 MAIN_CHAT = None                 # filled in at start: the first channel above (its pinned scoreboard is never touched)
-JOBS_CHANNEL = 0                 # FadeHost: put the id of your private "jobs" channel here, like -1001234567890.
+JOBS_CHANNEL = -1005943296582                # FadeHost: put the id of your private "jobs" channel here, like -1001234567890.
                                  # (On AletCloud the same number goes into the variable JOBS_CHANNEL.)
 SESSION_FILE = "ub_session.txt"  # made by ub_login.py
 EMOJI_FILE = "Emoji.txt"
@@ -736,6 +736,7 @@ async def _run_bot_side(bot):
 
         _ORDER["fn"] = order_fn
         log.info("Jobs link ready: orders go to channel %s (%d channels watched)", JOBS_CHANNEL, len(allowed))
+        await notify(bot, "linkready", f"\U0001F517 Jobs link is on. Orders go to channel {JOBS_CHANNEL}, watching {len(allowed)} channels.")
     except Exception:
         log.exception("Jobs link failed to start (your bot keeps working)")
 
