@@ -25,8 +25,8 @@ import ub_guard
 log = logging.getLogger("emojihelper")
 
 # ============ CONFIG: FILL IN API_ID AND API_HASH ============
-API_ID = 37424514                       # number from my.telegram.org (spare account)
-API_HASH = "9376199c6b1f1d5241ecbfc1533b57cc"                    # long text from my.telegram.org
+API_ID = 1234567                       # number from my.telegram.org (spare account)
+API_HASH = "X"                    # long text from my.telegram.org
 OWNER_ID = 536042685
 CHATS = ["xtracity",             # Man City Xtra (same channel your bot posts to)
          -1001928430600,         # goal channel
@@ -830,11 +830,10 @@ class _AlertBot:
 
     async def send_message(self, chat_id, text, **kw):
         if self.token:
-            ok = await asyncio.get_running_loop().run_in_executor(None, _bot_api_send, self.token, OWNER_ID, text)
-            if ok:
-                return
+            await asyncio.get_running_loop().run_in_executor(None, _bot_api_send, self.token, OWNER_ID, text)
         try:
-            await self.client.send_message(JOBS_CHANNEL, "HELPER: " + text)
+            with ub_guard.allow_while_paused():
+                await self.client.send_message(JOBS_CHANNEL, "HELPER: " + text)
         except Exception:
             pass
 
@@ -886,7 +885,8 @@ async def _run_helper():
 
         async def reply(text):
             try:
-                await client.send_message(jobs_ent, text)
+                with ub_guard.allow_while_paused():         # STATUS / CONTINUE answer even while paused
+                    await client.send_message(jobs_ent, text)
             except Exception:
                 pass
 
@@ -915,9 +915,9 @@ async def _run_helper():
             if cmd == "STOP":
                 _PAUSED["on"] = True
                 await reply("HELPER paused. Send GO to start again.")
-            elif cmd == "GO":
+            elif cmd in ("GO", "CONTINUE"):
                 _PAUSED["on"] = False
-                await reply("HELPER running again.")
+                await reply("HELPER: " + ub_guard.GUARD.resume_now() + "\n" + ub_guard.status_text())
             elif cmd == "BOARDTEST":
                 import ubsub
                 await reply("Board test: 3 boards follow (1, 2 and 3 pairs). Screenshot them please.")
@@ -943,13 +943,17 @@ async def _run_helper():
             if len(seen_ids) > 3000:
                 seen_ids.clear()
             text = m.message.strip()
-            if text.upper() in ("PING", "STATUS", "STOP", "GO", "BOARDTEST"):
+            if text.upper() in ("PING", "STATUS", "STOP", "GO", "CONTINUE", "BOARDTEST"):
                 asyncio.create_task(command(text.upper()))
                 return
             parsed = _parse_job(text)
             if not parsed:
                 return
             chat, mid, ctx = parsed
+            try:
+                ub_guard.set_match_mode(ctx.get("mm"))           # match mode: shorter pauses
+            except Exception:
+                pass
             if m.date and time.time() - m.date.timestamp() > JOB_MAX_AGE:
                 return
             if chat not in ok_set:
@@ -970,10 +974,12 @@ async def _run_helper():
         async def poller():
             while True:
                 await asyncio.sleep(JOBS_POLL_EVERY)
-                if ub_guard.GUARD.blocked():
+                why = ub_guard.GUARD.blocked()
+                if why and not why.startswith("paused"):          # while paused it still looks for CONTINUE
                     continue
                 try:
-                    msgs = await client.get_messages(jobs_ent, min_id=state["last"], limit=30)
+                    with ub_guard.allow_while_paused():
+                        msgs = await client.get_messages(jobs_ent, min_id=state["last"], limit=30)
                 except Exception as e:
                     log.warning("Emoji helper: could not read the jobs channel: %r", e)
                     continue
