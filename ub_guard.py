@@ -1,782 +1,997 @@
-# ub_guard.py - safety layer for the helper account (ub.py)
-# Put this file next to ub.py. It needs no new pip package.
-#
-# What it does:
-#   - spaces out edits (minimum gap + random jitter) and caps them per minute/hour/day
-#   - goals first: a priority queue for match-day bursts
-#   - obeys every FloodWait, pauses the helper, and stops it on bad signs
-#   - never asks Telegram for a login code and never logs out other sessions
-#   - kill switch: create an empty file named helper.off next to ub.py
-#   - telemetry: one line per request in ub_logs/, plus daily and per-match reports
-#   - messages you through the main bot when something happens
-# It never writes post texts, phone numbers, api_hash, tokens or session strings.
-
+"""
+Man City Xtra - EMOJI HELPER (the spare Premium account).
+"""
 import asyncio
 import contextvars
-import heapq
-import inspect
-import itertools
+import copy
 import json
 import logging
 import os
-import random
 import re
+import sqlite3
 import time
-from collections import deque
-from datetime import datetime, timedelta, timezone
+import unicodedata
+import urllib.parse
+import urllib.request
 
-from telethon import TelegramClient, errors
+from telethon import TelegramClient, events, utils
+from telethon.errors import FloodWaitError
+from telethon.sessions import StringSession
+from telethon.tl import types as T
+from telethon.tl.functions.messages import EditMessageRequest
 
-# ======================= LIMITS (change here) =======================
-def _flag(name, default):
-    v = os.environ.get(name)
-    return default if v is None or not v.strip() else v.strip().lower() in ("1", "true", "yes", "on")
+import ub_guard
 
+log = logging.getLogger("emojihelper")
 
-# On AletCloud set these in the Variables page (HELPER_ENABLED=1, DRY_RUN=1 or 0). Without a variable the value below is used.
-HELPER_ENABLED = _flag("HELPER_ENABLED", False)   # False = the helper never starts
-DRY_RUN = _flag("DRY_RUN", True)                  # True = connect and log, but send no edits
-MIN_EDIT_GAP_S = 4.0           # at least this many seconds between two edits
-EDIT_JITTER_S = 3.0            # plus a random 0-3 s on top of the gap
-MAX_EDITS_PER_MIN = 6
-MAX_EDITS_PER_HOUR = 40
-MAX_EDITS_PER_DAY = 150        # then the helper pauses until 00:05 EAT
-MAX_EDITS_PER_POST = 3         # per post, per hour
-MAX_QUEUE_WAIT_S = 120         # an edit that waits longer is dropped (post stays plain)
-MAX_READS_PER_DAY = 1500       # get_messages / history reads per day
-FLOOD_WAIT_MULTIPLIER = 1.5    # after a FloodWait: pause for wait x 1.5 ...
-FLOOD_EXTRA_S = (10, 60)       # ... plus 10-60 s random
-FLOOD_STOP_S = 300             # one FloodWait longer than this = STOP
-MAX_FLOODS_PER_DAY = 3         # this many FloodWaits in 24 h = STOP
-MAX_CONNECTS_PER_HOUR = 6      # more (re)connections than this in 1 hour = STOP
-CONNECTION_RETRIES = 3         # Telethon: tries per reconnect
-RETRY_DELAY_S = 10             # Telethon: seconds between those tries
-FLOOD_SLEEP_THRESHOLD_S = 60   # Telethon sleeps through shorter waits itself (we log them)
-ALERT_COOLDOWN_S = 600         # the same kind of alert at most every 10 minutes
-MATCH_GAP_S = 90 * 60          # 90 min without edits = the match burst is over
-MATCH_MIN_EDITS = 15           # bursts with at least this many edits get a match report
-LOG_KEEP_DAYS = 30
-# Goals first. 0 = most urgent. Checked in the post text, not case-sensitive.
-PRIORITY_RULES = [
-    (0, r"\bgo+a+l(?!keep)|no goal|\bvar\b"),
-    (1, r"kick-?off|half-?time|second-?half|full-?time|matchday|red card|\U0001F7E5|\U0001F522"),
-]
-DEFAULT_PRIORITY = 2
-# Fixed, honest names, so the helper looks the same after every restart.
-# Never copy an official Telegram app's names here.
-DEVICE_MODEL = "XtraCity Helper"
-SYSTEM_VERSION = "Linux"
-APP_VERSION = "1.0"
-# ====================================================================
-
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-OFF_FILE = os.path.join(BASE_DIR, "helper.off")
-PAUSE_FILE = os.path.join(BASE_DIR, "ub_pause.json")
-LOG_DIR = os.path.join(BASE_DIR, "ub_logs")
-EAT = timezone(timedelta(hours=3))
-
-EDIT_TYPES = {"EditMessageRequest"}
-READ_TYPES = {"GetHistoryRequest", "GetMessagesRequest"}
-SEND_TYPES = {"SendMessageRequest", "SendMediaRequest", "ForwardMessagesRequest"}
-UPDATE_TYPES = {"GetDifferenceRequest", "GetChannelDifferenceRequest", "GetStateRequest"}
-# The helper must never do these. Logging in and logging others out is done by hand.
-NEVER_SEND = {"SendCodeRequest", "ResendCodeRequest", "ResetAuthorizationsRequest",
-              "ResetAuthorizationRequest", "DeleteAccountRequest", "LogOutRequest"}
+# ============ CONFIG: FILL IN API_ID AND API_HASH ============
+API_ID = 1234567                       # number from my.telegram.org (spare account)
+API_HASH = "X"                    # long text from my.telegram.org
+OWNER_ID = 536042685
+CHATS = ["xtracity",             # Man City Xtra (same channel your bot posts to)
+         -1001928430600,         # goal channel
+         -1001204233758]         # my private test channel
+MAIN_CHAT = None                 # filled in at start: the first channel above (its pinned scoreboard is never touched)
+JOBS_CHANNEL = -1005943296582                # FadeHost: put the id of your private "jobs" channel here, like -1001234567890.
+                                 # (On AletCloud the same number goes into the variable JOBS_CHANNEL.)
+SESSION_FILE = "ub_session.txt"  # made by ub_login.py
+EMOJI_FILE = "Emoji.txt"
+CLUBS_FILE = "Clubs.txt"         # lines like  Liverpool | LIV  (the goal post writes the short code)
+OFF_FILE = "ub_off.txt"          # create a file with this name to pause the helper
+MAIN_DB = "bot.db"
+#
+# On AletCloud these come from the Variables page, so nothing secret is ever written in a file:
+#   API_ID, API_HASH, UB_SESSION (the login string), JOBS_CHANNEL, HELPER_ENABLED, DRY_RUN, ALERT_BOT_TOKEN (optional)
+if os.environ.get("API_ID", "").strip().isdigit():
+    API_ID = int(os.environ["API_ID"].strip())
+if os.environ.get("API_HASH", "").strip():
+    API_HASH = os.environ["API_HASH"].strip()
+if os.environ.get("JOBS_CHANNEL", "").strip().lstrip("-").isdigit():
+    JOBS_CHANNEL = int(os.environ["JOBS_CHANNEL"].strip())
 
 
-def _cls(name):
-    c = getattr(errors, name, None)
-    return c if isinstance(c, type) else None
+PH = "\U0001F539"                # placeholder under each custom emoji (the bot strips it when reading)
+DEBOUNCE = 1.5                   # seconds to wait so the bot finishes its own edits first
+MAX_PER_POST = 20
+POLL_EVERY = 300                 # safety net only: check the latest posts this often (the bot normally orders each edit)
+MAX_AGE = 900                    # only posts younger than this many seconds are touched
+DEBUG_FIRST = 0                  # tells you what it did with the first few posts after each start (0 = silent)
+
+BAD_NAMES = ["MessageEntityTextUrl", "MessageEntityUrl", "MessageEntityMention", "MessageEntityMentionName",
+             "MessageEntityHashtag", "MessageEntityCashtag", "MessageEntityBotCommand", "MessageEntityCode",
+             "MessageEntityPre", "MessageEntityEmail"]
+BAD = tuple(getattr(T, n) for n in BAD_NAMES if hasattr(T, n))
+CustomEmoji = T.MessageEntityCustomEmoji
+Blockquote = getattr(T, "MessageEntityBlockquote", None)
+Bold = getattr(T, "MessageEntityBold", None)
+CARD_QUOTE = False                # card posts (yellow / red) are shown as a quote block, in bold
 
 
-AUTH_ERRORS = tuple(c for c in map(_cls, (
-    "UnauthorizedError", "AuthKeyDuplicatedError", "SessionRevokedError",
-    "AuthKeyUnregisteredError", "UserDeactivatedError", "UserDeactivatedBanError",
-    "SessionExpiredError")) if c)
-FLOOD_ERRORS = tuple(c for c in map(_cls, (
-    "FloodError", "FloodWaitError", "FloodPremiumWaitError")) if c)
-PEER_FLOOD = _cls("PeerFloodError")
-
-try:
-    _CALL_TAKES_THRESHOLD = "flood_sleep_threshold" in inspect.signature(
-        TelegramClient.__call__).parameters
-except (TypeError, ValueError):
-    _CALL_TAKES_THRESHOLD = False
-
-_log = logging.getLogger("ub_guard")
+# ---------------------------------------------------------------- names -> emoji ids
+def normch(c):
+    if c in "’‘ʼ′`´":
+        return "'"
+    d = unicodedata.normalize("NFD", c)
+    return d[0] if d else c
 
 
-class HelperBlocked(Exception):
-    """Raised instead of sending a request while the helper is paused or stopped."""
+def norm(s):
+    """Same length as the input; removes accents letter by letter (Kovačić -> Kovacic)."""
+    return "".join(normch(c) for c in s)
 
 
-class _Superseded(Exception):
-    """A newer edit for the same post is waiting, so this one is skipped."""
+def u16(s):
+    return len(s.encode("utf-16-le")) // 2
 
 
-# ----------------------------- telemetry -----------------------------
-def _now_eat(ts=None):
-    return datetime.fromtimestamp(time.time() if ts is None else ts, EAT)
+_tbl = {"mtime": None, "alias": {}, "rx": None, "firsts": set(), "path": None, "codes": {}}
 
 
-def tele(kind, **fields):
-    """Add one line to ub_logs/ub_YYYY-MM-DD.jsonl. Never raises."""
+def emoji_path():
+    """Emoji.txt, found even if it was uploaded as emoji.txt (capital letters matter on the server)."""
+    if os.path.exists(EMOJI_FILE):
+        return EMOJI_FILE
     try:
-        ts = time.time()
-        rec = {"t": _now_eat(ts).strftime("%H:%M:%S"), "ts": round(ts, 3), "k": kind}
-        for key, value in fields.items():
-            if value is not None:
-                rec[key] = value
-        os.makedirs(LOG_DIR, exist_ok=True)
-        path = os.path.join(LOG_DIR, "ub_%s.jsonl" % _now_eat(ts).strftime("%Y-%m-%d"))
-        with open(path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    except Exception:
+        for n in os.listdir("."):
+            if n.lower() == EMOJI_FILE.lower():
+                return n
+    except OSError:
+        pass
+    return None
+
+
+def load_codes(alias):
+    """Clubs.txt (Name | CODE) -> {CODE: emoji id}, using the club's emoji from Emoji.txt. MCI = Man City."""
+    codes = {}
+    path = None
+    try:
+        for n in os.listdir("."):
+            if n.lower() == CLUBS_FILE.lower():
+                path = n
+    except OSError:
         pass
 
+    def emoji_for(name):
+        words = norm(name).split()
+        while words:                                   # "Newcastle United" -> "Newcastle United", then "Newcastle"
+            k = " ".join(words)
+            if k in alias:
+                return alias[k]
+            if k.upper() in alias:
+                return alias[k.upper()]
+            words = words[:-1]
+            if words == ["Manchester"]:
+                break
+        return None
 
-def _append(path, line):
+    if path:
+        try:
+            with open(path, encoding="utf-8-sig") as f:
+                for line in f:
+                    if "|" not in line:
+                        continue
+                    nm, code = line.rsplit("|", 1)
+                    code = code.strip().upper()
+                    doc = emoji_for(nm.strip())
+                    if code and doc:
+                        codes[code] = doc
+        except OSError:
+            pass
+    for nm in ("Man City", "Manchester City", "City"):   # City is not in Clubs.txt: MCI is built in
+        if nm in alias:
+            codes.setdefault("MCI", alias[nm])
+            break
+    return codes
+
+
+def load_table():
+    path = emoji_path()
+    if not path:
+        return None
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "a", encoding="utf-8") as fh:
-            fh.write(line + "\n")
+        mt = os.path.getmtime(path)
+    except OSError:
+        return None
+    if mt == _tbl["mtime"] and path == _tbl["path"]:
+        return _tbl
+    alias = {}
+    with open(path, encoding="utf-8-sig") as f:
+        for line in f:
+            if "|" not in line:
+                continue
+            a, b = line.rsplit("|", 1)
+            b = b.strip()
+            if not b.isdigit():
+                continue
+            for n in a.split(","):
+                n = n.strip()
+                if not n:
+                    continue
+                k = norm(n)
+                alias.setdefault(k, int(b))
+                if len(k) >= 5:
+                    alias.setdefault(k.upper(), int(b))
+    keys = sorted(alias, key=len, reverse=True)
+    firsts = {k.split(" ")[0] for k in alias if " " in k}
+    rx = None
+    if keys:
+        rx = re.compile(r"(?<!\w)(?:" + "|".join(re.escape(k) for k in keys) + r")(?!\w)")
+    _tbl.update(mtime=mt, alias=alias, rx=rx, firsts=firsts, path=path, codes=load_codes(alias))
+    log.info("Emoji helper: %d names loaded from %s", len(alias), path)
+    return _tbl
+
+
+# ---------------------------------------------------------------- text surgery
+def find_inserts(text, entities, tbl):
+    """[(index in text right after the name, emoji id)] in reading order."""
+    if not tbl or not tbl["rx"]:
+        return []
+    nt = norm(text)
+    bad = [(e.offset, e.offset + e.length) for e in entities if isinstance(e, BAD)]
+    out = []
+    for m in tbl["rx"].finditer(nt):
+        s, e = m.start(), m.end()
+        key = m.group(0)
+        if bad:
+            a, b = u16(text[:s]), u16(text[:e])
+            if any(a < y and b > x for x, y in bad):
+                continue                      # inside a link, @mention, #tag or code
+        if key == "City" and re.search(r"[A-Z][\w'-]*\s+$", nt[:s]):
+            continue                          # "Leicester City" is not Man City
+        if " " not in key and key in tbl["firsts"] and re.match(r"\s+[A-Z][a-z]", nt[e:]):
+            continue                          # "Enzo Maresca" is not Enzo Fernandez
+        line_start = nt.rfind("\n", 0, s) + 1
+        if nt[line_start:s].strip(" \ufe0f") == "\U0001F3C6":
+            out.append((s, tbl["alias"][key], True))   # 🏆 line: the emoji goes before the competition name
+            if len(out) >= MAX_PER_POST:
+                break
+            continue
+        if nt[e:e + 2] == "'s":
+            e += 2                            # Haaland's  ->  emoji after the 's
+        out.append((e, tbl["alias"][key]))
+        if len(out) >= MAX_PER_POST:
+            break
+    return out
+
+
+def apply_inserts(text, entities, inserts):
+    ents = [copy.copy(e) for e in entities]
+    for item in sorted(inserts, key=lambda x: x[0], reverse=True):
+        idx, doc = item[0], item[1]
+        before = len(item) > 2 and item[2]
+        p = u16(text[:idx])
+        ins = (PH + " ") if before else (" " + PH)
+        n = u16(ins)
+        for e in ents:
+            if e.offset >= p:
+                e.offset += n
+            elif e.offset + e.length > p:
+                e.length += n
+        text = text[:idx] + ins + text[idx:]
+        ents.append(CustomEmoji(offset=p if before else p + 1, length=u16(PH), document_id=doc))
+    ents.sort(key=lambda e: e.offset)
+    return text, ents
+
+
+def apply_marks(text, entities, tbl):
+    """The bot writes a blue diamond next to a team name:  diamond Leeds ... Man City diamond.
+    Each diamond becomes that team's Premium emoji. A diamond whose team has no emoji is removed."""
+    nt = norm(text)
+    ents = [copy.copy(e) for e in entities]
+    keep, kill = [], []
+    for i, ch in enumerate(text):
+        if ch != PH:
+            continue
+        doc = None
+        m = tbl["rx"].match(nt, i + 1)                 # a name right after the diamond
+        if m:
+            doc = tbl["alias"][m.group(0)]
+        else:                                          # or a name right before it
+            for m in tbl["rx"].finditer(nt, max(0, i - 40), i):
+                if m.end() == i and not (m.group(0) == "City" and re.search(r"[A-Z][\w'-]*\s+$", nt[:m.start()])):
+                    doc = tbl["alias"][m.group(0)]
+        if not doc:                                    # a short club code:  diamond LIV ... MCI diamond
+            codes = tbl.get("codes") or {}
+            m2 = re.match(r"\s*([A-Z0-9]{2,5})(?!\w)", text[i + 1:])
+            if m2 and m2.group(1) in codes:
+                doc = codes[m2.group(1)]
+            else:
+                m2 = re.search(r"(?<!\w)([A-Z0-9]{2,5})\s*$", text[max(0, i - 12):i])
+                if m2 and m2.group(1) in codes:
+                    doc = codes[m2.group(1)]
+        (keep if doc else kill).append((i, doc))
+    n = u16(PH)
+    for i, _ in sorted(kill, reverse=True):            # take out the unused diamonds, right to left
+        p = u16(text[:i])
+        for e in ents:
+            if e.offset >= p + n:
+                e.offset -= n
+            elif e.offset + e.length > p:
+                e.length = max(0, e.length - n)
+        text = text[:i] + text[i + 1:]
+    for i, doc in keep:
+        shift = sum(1 for k, _ in kill if k < i)
+        ents.append(CustomEmoji(offset=u16(text[:i - shift]), length=n, document_id=doc))
+    ents = [e for e in ents if e.length > 0]
+    ents.sort(key=lambda e: e.offset)
+    return text, ents
+
+
+# ---------------------------------------------------------------- match-event emojis (Events.txt)
+EVENTS_FILE = "Events.txt"
+CARD_CHARS = {"\U0001F7E8": "yellow", "\U0001F7E5": "red"}
+PHASE_RX = re.compile(r"^\s*(KICK-OFF|HALF-TIME|SECOND-HALF|FULL-TIME)\b")
+FREE_MAX = 90                                     # typed words only count in short posts
+
+
+def load_events():
+    """Events.txt: lines like  yellow = 5841245781297734987  (# starts a comment)."""
+    path = None
+    try:
+        for n in os.listdir("."):
+            if n.lower() == EVENTS_FILE.lower():
+                path = n
+    except OSError:
+        pass
+    if not path:
+        return None
+    ev = {}
+    with open(path, encoding="utf-8-sig") as f:
+        for line in f:
+            line = line.split("#", 1)[0].strip()
+            if "=" not in line:
+                continue
+            k, v = [p.strip() for p in line.split("=", 1)]
+            if v.isdigit():
+                ev[k.lower()] = int(v)
+    return ev or None
+
+
+def _bot_db(sql, args=()):
+    try:
+        con = sqlite3.connect(f"file:{MAIN_DB}?mode=ro", uri=True, timeout=5)
+        try:
+            return con.execute(sql, args).fetchone()
+        finally:
+            con.close()
+    except Exception:
+        return None
+
+
+_CTX = contextvars.ContextVar("ub_ctx", default=None)   # facts the bot put into the job (helper on AletCloud has no bot.db)
+
+
+def match_mode_on():
+    c = _CTX.get()
+    if c is not None:
+        return bool(c.get("mm"))
+    r = _bot_db("SELECT v FROM settings WHERE k=?", ("match_mode",))
+    return bool(r and str(r[0]).strip() == "1")
+
+
+def goal_is_opp(mid):
+    """True = opposition goal, False = City goal, None = the bot has not recorded it (yet)."""
+    c = _CTX.get()
+    if c is not None:
+        v = c.get("opp")
+        return None if v is None else bool(v)
+    r = _bot_db("SELECT v FROM settings WHERE k=?", ("goal_log",))
+    try:
+        for g in json.loads(r[0]) if r and r[0] else []:
+            if g.get("id") == mid:
+                return bool(g.get("opp"))
     except Exception:
         pass
+    return None
 
 
-def _req_name(request):
-    if isinstance(request, (list, tuple)):
-        return "list"
-    return type(request).__name__
+def _cover(text, i):
+    """Number of characters of the emoji at text[i] (one, plus a trailing variation selector if there is one)."""
+    return 1 + (1 if text[i + 1:i + 2] == "\ufe0f" else 0)
 
 
-def _peer_key(peer):
-    if peer is None:
-        return None
-    if isinstance(peer, (int, str)):
-        return str(peer)
-    for attr in ("channel_id", "chat_id", "user_id", "id"):
-        value = getattr(peer, attr, None)
-        if isinstance(value, int):
-            return str(value)
-    return type(peer).__name__
+def events_pass(text, ents, ev, mid):
+    """Match-event emojis. Replaces a plain emoji in place, or adds one (with the diamond placeholder).
+    Returns (text, entities, changed)."""
+    ents = list(ents)
+    head = text.lstrip()
+    lead = len(text) - len(head)
+    marks = []            # replacements: (index in text, length in chars, emoji id)
+    adds = []             # insertions:   (index, emoji id, before?)
+    quote = False
 
-
-def _chat_of(request):
-    try:
-        if isinstance(request, (list, tuple)):
-            return None
-        return _peer_key(getattr(request, "peer", None) or getattr(request, "channel", None))
-    except Exception:
-        return None
-
-
-_PRIO = None
-
-
-def _priority(text):
-    global _PRIO
-    if _PRIO is None:
-        _PRIO = [(p, re.compile(rx, re.IGNORECASE)) for p, rx in PRIORITY_RULES]
-    for prio, rx in _PRIO:
-        if text and rx.search(text):
-            return prio
-    return DEFAULT_PRIORITY
-
-
-# ------------------------------ the guard ------------------------------
-class _Guard:
-    def __init__(self):
-        self.client = None
-        self.alert_hook = None
-        self.stopped = False
-        self.paused_until = 0.0
-        self.reason = ""
-        self.was_paused = False
-        self.off_seen = False
-        self.day = _now_eat().strftime("%Y-%m-%d")
-        self.edits_day = 0
-        self.reads_day = 0
-        self.floods = deque()
-        self.connects = deque()
-        self.post_edits = {}
-        self.burst = None
-        self.last_alert = {}
-        self._load()
-
-    # state on disk, so a pause or stop survives a restart
-    def _load(self):
-        try:
-            with open(PAUSE_FILE, encoding="utf-8") as fh:
-                st = json.load(fh)
-            self.stopped = bool(st.get("stopped"))
-            self.paused_until = float(st.get("until", 0))
-            self.reason = str(st.get("reason", ""))
-        except Exception:
-            pass
-
-    def _save(self):
-        try:
-            with open(PAUSE_FILE, "w", encoding="utf-8") as fh:
-                json.dump({"stopped": self.stopped, "until": self.paused_until,
-                           "reason": self.reason,
-                           "at": _now_eat().strftime("%Y-%m-%d %H:%M:%S")}, fh)
-        except Exception:
-            pass
-
-    def _disconnect_later(self):
-        client = self.client
-        if client is None:
-            return
-        try:
-            asyncio.get_running_loop().create_task(_safe_disconnect(client))
-        except RuntimeError:
-            pass
-
-    def blocked(self):
-        """None if the helper may work, otherwise the reason it may not."""
-        if not HELPER_ENABLED:
-            return "HELPER_ENABLED is False"
-        if os.path.exists(OFF_FILE):
-            if not self.off_seen:
-                self.off_seen = True
-                tele("kill_switch")
-                self.alert("Kill switch is on (helper.off found). The helper is paused and "
-                           "disconnected. Delete helper.off and restart the bot to turn it "
-                           "back on.", key="off")
-                self._disconnect_later()
-            return "kill switch file helper.off exists"
-        if self.stopped:
-            return "stopped: " + self.reason
-        if time.time() < self.paused_until:
-            return "paused: " + self.reason
-        return None
-
-    def roll_day(self):
-        today = _now_eat().strftime("%Y-%m-%d")
-        if today != self.day:
-            old, self.day = self.day, today
-            self.edits_day = 0
-            self.reads_day = 0
-            _daily_report(old)
-
-    def pause(self, reason, seconds):
-        until = time.time() + max(1.0, seconds)
-        if until <= self.paused_until:
-            return
-        self.paused_until, self.reason, self.was_paused = until, reason, True
-        self._save()
-        tele("pause", reason=reason, secs=int(seconds))
-        self.alert("Helper paused for %d min: %s" % (max(1, round(seconds / 60)), reason),
-                   key="pause")
-
-    def pause_until_tomorrow(self, reason):
-        now = _now_eat()
-        nxt = (now + timedelta(days=1)).replace(hour=0, minute=5, second=0, microsecond=0)
-        self.pause(reason, (nxt - now).total_seconds())
-
-    def stop(self, reason):
-        if self.stopped:
-            return
-        self.stopped, self.reason = True, reason
-        self._save()
-        tele("stop", reason=reason)
-        self.alert("Helper STOPPED: %s\nIt stays off until you delete ub_pause.json on the "
-                   "host and restart the bot." % reason, key="stop")
-        self._disconnect_later()
-
-    def on_flood(self, seconds, req, slept=False):
-        now = time.time()
-        self.floods.append(now)
-        while self.floods and now - self.floods[0] > 86400:
-            self.floods.popleft()
-        tele("flood", req=req, wait_s=int(seconds), slept=slept, n24h=len(self.floods))
-        if self.burst:
-            self.burst["floods"] += 1
-        if seconds > FLOOD_STOP_S:
-            self.stop("FloodWait of %ds on %s" % (seconds, req))
-        elif len(self.floods) >= MAX_FLOODS_PER_DAY:
-            self.stop("%d FloodWaits in 24 h (last: %ds on %s)" % (len(self.floods), seconds, req))
-        else:
-            self.pause("FloodWait %ds on %s" % (seconds, req),
-                       seconds * FLOOD_WAIT_MULTIPLIER + random.uniform(*FLOOD_EXTRA_S))
-
-    def on_error(self, exc, req):
-        if getattr(exc, "_ub_seen", False):
-            return
-        try:
-            exc._ub_seen = True
-        except Exception:
-            pass
-        text = str(getattr(exc, "message", "") or exc).upper()
-        if FLOOD_ERRORS and isinstance(exc, FLOOD_ERRORS):
-            self.on_flood(int(getattr(exc, "seconds", 0) or 0), req)
-        elif AUTH_ERRORS and isinstance(exc, AUTH_ERRORS):
-            self.stop("%s on %s: the login is gone. Log in again by hand only after "
-                      "reading the checklist." % (type(exc).__name__, req))
-        elif "FROZEN" in text:
-            self.stop("the account looks frozen (%s). Open @SpamBot from the phone."
-                      % text[:60])
-        elif PEER_FLOOD and isinstance(exc, PEER_FLOOD):
-            self.pause("PEER_FLOOD: the account is limited", 24 * 3600)
-
-    def on_connect(self):
-        now = time.time()
-        self.connects.append(now)
-        while self.connects and now - self.connects[0] > 3600:
-            self.connects.popleft()
-        tele("connect", n1h=len(self.connects))
-        if len(self.connects) > MAX_CONNECTS_PER_HOUR:
-            self.stop("%d (re)connections in 1 hour: network or host trouble"
-                      % len(self.connects))
-
-    def post_ok(self, key):
-        now = time.time()
-        q = self.post_edits.setdefault(key, deque())
-        while q and now - q[0] > 3600:
-            q.popleft()
-        return len(q) < MAX_EDITS_PER_POST
-
-    def post_note(self, key):
-        self.post_edits.setdefault(key, deque()).append(time.time())
-        if len(self.post_edits) > 500:
-            cutoff = time.time() - 3600
-            for k in [k for k, q in self.post_edits.items() if not q or q[-1] < cutoff]:
-                del self.post_edits[k]
-
-    def burst_note(self, ok):
-        now = time.time()
-        if self.burst and now - self.burst["last"] > MATCH_GAP_S:
-            self.burst_close()
-        b = self.burst
-        if b is None:
-            b = self.burst = {"start": now, "last": now, "edits": 0, "fails": 0,
-                              "floods": 0, "peak": 0, "times": deque()}
-        b["last"] = now
-        b["edits"] += 1
-        if not ok:
-            b["fails"] += 1
-        b["times"].append(now)
-        while b["times"] and now - b["times"][0] > 60:
-            b["times"].popleft()
-        b["peak"] = max(b["peak"], len(b["times"]))
-
-    def burst_close(self):
-        b, self.burst = self.burst, None
-        if not b or b["edits"] < MATCH_MIN_EDITS:
-            return
-        s, e = _now_eat(b["start"]), _now_eat(b["last"])
-        line = ("Match report %s %s-%s: %d edits (%d failed), busiest minute %d, "
-                "%d FloodWaits" % (s.strftime("%Y-%m-%d"), s.strftime("%H:%M"),
-                                   e.strftime("%H:%M"), b["edits"], b["fails"],
-                                   b["peak"], b["floods"]))
-        tele("match", text=line)
-        _append(os.path.join(LOG_DIR, "matches.txt"), line)
-        self.alert(line, key="match")
-
-    def alert(self, text, key="misc"):
-        now = time.time()
-        if now - self.last_alert.get(key, 0) < ALERT_COOLDOWN_S:
-            return
-        self.last_alert[key] = now
-        _log.warning(text)
-        if self.alert_hook is None:
-            return
-        try:
-            asyncio.get_running_loop().create_task(_run_hook(self.alert_hook, "[helper] " + text))
-        except RuntimeError:
-            pass
-
-
-async def _run_hook(hook, text):
-    try:
-        result = hook(text)
-        if inspect.isawaitable(result):
-            await result
-    except Exception as exc:
-        _log.warning("alert could not be sent: %s", exc)
-
-
-async def _safe_disconnect(client):
-    try:
-        await asyncio.sleep(0.1)
-        result = client.disconnect()
-        if inspect.isawaitable(result):
-            await result
-    except Exception:
-        pass
-
-
-GUARD = _Guard()
-
-
-# ------------------- edit queue: gaps, caps, goals first -------------------
-class _EditGate:
-    def __init__(self):
-        self.heap = []
-        self.seq = itertools.count()
-        self.runner = None
-        self.next_ok = 0.0       # monotonic time when the next edit may go
-        self.sent = deque()      # wall times of edits released in the last hour
-
-    async def wait_turn(self, prio, wanted=None):
-        loop = asyncio.get_running_loop()
-        fut = loop.create_future()
-        heapq.heappush(self.heap, (prio, next(self.seq), time.time(), fut, wanted))
-        if self.runner is None or self.runner.done():
-            self.runner = loop.create_task(self._run())
-        await fut
-
-    def _fail_all(self, why):
-        while self.heap:
-            item = heapq.heappop(self.heap)
-            if not item[3].done():
-                item[3].set_exception(HelperBlocked(why))
-
-    def _tidy(self, now):
-        keep = []
-        for item in self.heap:
-            prio, n, t_in, fut, wanted = item
-            if fut.done():
-                continue
-            if now - t_in > MAX_QUEUE_WAIT_S:
-                fut.set_exception(HelperBlocked("waited over %ds in the queue" % MAX_QUEUE_WAIT_S))
-                continue
-            if wanted is not None and not wanted():
-                fut.set_exception(_Superseded())
-                continue
-            keep.append(item)
-        if len(keep) != len(self.heap):
-            heapq.heapify(keep)
-            self.heap = keep
-
-    async def _run(self):
-        while self.heap:
-            why = GUARD.blocked()
-            if why:
-                self._fail_all(why)
-                return
-            now = time.time()
-            self._tidy(now)
-            if not self.heap:
-                return
-            while self.sent and now - self.sent[0] > 3600:
-                self.sent.popleft()
-            wait = self.next_ok - time.monotonic()
-            last_min = [t for t in self.sent if now - t < 60]
-            if len(last_min) >= MAX_EDITS_PER_MIN:
-                wait = max(wait, 60 - (now - last_min[0]) + 0.5)
-            if len(self.sent) >= MAX_EDITS_PER_HOUR:
-                wait = max(wait, 3600 - (now - self.sent[0]) + 0.5)
-            if wait > 0:
-                await asyncio.sleep(min(wait, 5.0))
-                continue
-            GUARD.roll_day()
-            if GUARD.edits_day >= MAX_EDITS_PER_DAY:
-                GUARD.pause_until_tomorrow("daily cap of %d edits reached" % MAX_EDITS_PER_DAY)
-                continue
-            fut = heapq.heappop(self.heap)[3]
-            if fut.done():
-                continue
-            self.sent.append(now)
-            GUARD.edits_day += 1
-            self.next_ok = time.monotonic() + MIN_EDIT_GAP_S + random.uniform(0, EDIT_JITTER_S)
-            fut.set_result(True)
-
-
-_GATE = _EditGate()
-_IN_UB_EDIT = contextvars.ContextVar("ub_in_edit", default=False)
-_LATEST = {}
-_EDIT_IDS = itertools.count(1)
-
-
-async def ub_edit(client, request):
-    """Send one EditMessageRequest through the guard.
-    Returns Telegram's answer, or None if the edit was skipped or failed
-    (the post then simply keeps its plain emojis)."""
-    t_in = time.time()
-    key = (_peer_key(getattr(request, "peer", None)), getattr(request, "id", None))
-    prio = _priority(getattr(request, "message", "") or "")
-    base = {"chat": key[0], "msg": key[1], "prio": prio}
-    why = GUARD.blocked()
-    if why:
-        tele("edit", ok=False, err="blocked", note=why, **base)
-        return None
-    if DRY_RUN:
-        tele("edit", ok=False, err="dry_run", **base)
-        return None
-    if not GUARD.post_ok(key):
-        tele("edit", ok=False, err="post_cap", **base)
-        return None
-    my_id = next(_EDIT_IDS)
-    _LATEST[key] = my_id
-    try:
-        await _GATE.wait_turn(prio, wanted=lambda: _LATEST.get(key) == my_id)
-    except _Superseded:
-        tele("edit", ok=False, err="superseded", **base)
-        return None
-    except HelperBlocked as exc:
-        tele("edit", ok=False, err="blocked", note=str(exc), **base)
-        return None
-    GUARD.post_note(key)
-    t0 = time.time()
-    token = _IN_UB_EDIT.set(True)
-    try:
-        if _CALL_TAKES_THRESHOLD:
-            result = await client(request, flood_sleep_threshold=0)
-        else:
-            result = await client(request)
-    except Exception as exc:
-        GUARD.on_error(exc, "EditMessageRequest")
-        tele("edit", ok=False, err=type(exc).__name__, wait_s=getattr(exc, "seconds", None),
-             q_s=round(t0 - t_in, 1), ms=int((time.time() - t0) * 1000), **base)
-        GUARD.burst_note(False)
-        return None
-    finally:
-        _IN_UB_EDIT.reset(token)
-        if _LATEST.get(key) == my_id:
-            _LATEST.pop(key, None)
-    tele("edit", ok=True, q_s=round(t0 - t_in, 1), ms=int((time.time() - t0) * 1000), **base)
-    GUARD.burst_note(True)
-    return result
-
-
-# ------------------------- the guarded client -------------------------
-class GuardedClient(TelegramClient):
-    """Use exactly like TelegramClient. Adds limits, telemetry and the kill switch."""
-
-    def __init__(self, *args, **kwargs):
-        kwargs.setdefault("connection_retries", CONNECTION_RETRIES)
-        kwargs.setdefault("retry_delay", RETRY_DELAY_S)
-        kwargs.setdefault("auto_reconnect", True)
-        kwargs.setdefault("flood_sleep_threshold", FLOOD_SLEEP_THRESHOLD_S)
-        for name, value in (("device_model", DEVICE_MODEL),
-                            ("system_version", SYSTEM_VERSION),
-                            ("app_version", APP_VERSION)):
-            if value:
-                kwargs.setdefault(name, value)
-        super().__init__(*args, **kwargs)
-        GUARD.client = self
-        _install_log_hook()
-
-    async def _call(self, sender, request, *args, **kwargs):
-        name = _req_name(request)
-        chat = _chat_of(request)
-        if name in NEVER_SEND:
-            tele("req", req=name, ok=False, err="never_send")
-            raise HelperBlocked("%s is never sent by the helper" % name)
-        if name in EDIT_TYPES or name in READ_TYPES or name in SEND_TYPES:
-            why = GUARD.blocked()
-            if why:
-                tele("req", req=name, chat=chat, ok=False, err="blocked", note=why)
-                raise HelperBlocked(why)
-            if name in READ_TYPES:
-                GUARD.roll_day()
-                if GUARD.reads_day >= MAX_READS_PER_DAY:
-                    GUARD.alert("Daily read cap (%d) reached. Reads stop until tomorrow."
-                                % MAX_READS_PER_DAY, key="readcap")
-                    tele("req", req=name, chat=chat, ok=False, err="read_cap")
-                    raise HelperBlocked("daily read cap reached")
-                GUARD.reads_day += 1
-            if name in EDIT_TYPES and not _IN_UB_EDIT.get():
-                await _GATE.wait_turn(1)   # edits from other code paths queue up too
-        t0 = time.monotonic()
-        try:
-            result = await super()._call(sender, request, *args, **kwargs)
-        except Exception as exc:
-            tele("req", req=name, chat=chat, ok=False, err=type(exc).__name__,
-                 wait_s=getattr(exc, "seconds", None),
-                 ms=int((time.monotonic() - t0) * 1000))
-            GUARD.on_error(exc, name)
-            raise
-        tele("req", req=name, chat=chat, ok=True, ms=int((time.monotonic() - t0) * 1000))
-        return result
-
-
-# ---------------- Telethon's own log lines: flood sleeps, connections ----------------
-_FLOOD_LOG = re.compile(r"Sleeping( early)? for (\d+)s .*? on (\w+) flood wait")
-
-
-class _TelethonLogHook(logging.Handler):
-    def emit(self, record):
-        try:
-            msg = record.getMessage()
-            m = _FLOOD_LOG.search(msg)
+    if head[:1] in CARD_CHARS:                                  # card posts: yellow / red (second yellow = both)
+        quote = CARD_QUOTE
+        i = lead
+        while i < len(text) and text[i] in CARD_CHARS:
+            key = CARD_CHARS[text[i]]
+            if key in ev:
+                marks.append((i, _cover(text, i), ev[key]))
+            i += _cover(text, i)
+    elif head.startswith("GOAL! ["):                          # goal posts: City or opposition emoji on the scorer line
+        opp = goal_is_opp(mid)
+        key = None if opp is None else ("goal_opp" if opp else "goal_city")
+        if key in ev:
+            m = re.search("\u26bd\ufe0f?", text)
             if m:
-                if m.group(1):
-                    tele("flood_early", req=m.group(3), wait_s=int(m.group(2)))
-                else:
-                    GUARD.on_flood(int(m.group(2)), m.group(3), slept=True)
-            elif "Connection to" in msg and "complete" in msg:
-                GUARD.on_connect()
+                marks.append((m.start(), m.end() - m.start(), ev[key]))
+    elif PHASE_RX.match(text):                                  # KICK-OFF / HALF-TIME / SECOND-HALF / FULL-TIME
+        if "whistle" in ev:
+            adds.append((lead, ev["whistle"], True))
+    elif re.match("\U0001F5A5\ufe0f? VAR", head):                # the bot's "VAR | CHECKING" reply
+        if "var" in ev:
+            marks.append((lead, _cover(text, lead), ev["var"]))
+    elif re.match("\U0001F4FA\ufe0f? VAR", head):                # the bot's "VAR | REFEREE AT THE MONITOR" reply
+        if "varmonitor" in ev:
+            marks.append((lead, _cover(text, lead), ev["varmonitor"]))
+    elif re.match("(\U0001F6AB|\u274c) VAR", head):              # the bot's "VAR | GOAL DISALLOWED / CARD CANCELLED / DECISION REVERSED"
+        if "nogoal" in ev:
+            marks.append((lead, 1, ev["nogoal"]))
+        m = re.search(r"VAR\b", text)
+        if m and "var" in ev:
+            adds.append((m.end(), ev["var"], False))
+    elif len(text) <= FREE_MAX and not head.startswith(("/", "\u23f1", "\U0001F504")) and match_mode_on():
+        low = text.lower()
+        m_off = re.search(r"\b(offside|flag)\b", low)
+        m_mon = re.search(r"\bvar\b[^\n]{0,12}\bmonitor\b", low)
+        m_var = re.search(r"\bvar\b", low)
+        m_ng = re.search(r"\bno goal\b", low)
+        m_inj = re.search(r"\b(injury|down)\b", low)
+        if m_off and "flag" in ev:
+            adds.append((lead, ev["flag"], True))
+        if m_inj and "injury" in ev:
+            adds.append((lead, ev["injury"], True))
+        if m_mon and "varmonitor" in ev:
+            adds.append((m_mon.end(), ev["varmonitor"], False))
+        elif m_var and "var" in ev:
+            adds.append((m_var.end(), ev["var"], False))
+        if m_ng and "nogoal" in ev:
+            adds.append((m_ng.end(), ev["nogoal"], False))
+
+    if not marks and not adds:
+        return text, ents, False
+    by_idx = sorted(adds, key=lambda a: a[0])
+    if adds:
+        text2, ents = apply_inserts(text, ents, adds)
+    else:
+        text2 = text
+    for i, n, d in marks:
+        j = _remap(i, by_idx)
+        ents.append(CustomEmoji(offset=u16(text2[:j]), length=u16(text2[j:j + n]), document_id=d))
+    if quote and Blockquote is not None and not any(isinstance(e, Blockquote) for e in ents):
+        body = text2.strip()
+        start = u16(text2[:len(text2) - len(text2.lstrip())])
+        if body:
+            ents.append(Blockquote(offset=start, length=u16(body)))
+            if Bold is not None and not any(isinstance(e, Bold) for e in ents):
+                ents.append(Bold(offset=start, length=u16(body)))
+    ents.sort(key=lambda e: (e.offset, -e.length))
+    return text2, ents, True
+
+
+def _remap(i, by_idx):
+    """New char index of an original index after the insertions in by_idx (sorted by index)."""
+    out = i
+    for idx, _id, before in by_idx:
+        if idx < i or (idx == i and before):
+            out += len((PH + " ") if before else (" " + PH))
+    return out
+
+
+# ---------------------------------------------------------------- main bot's data (read only)
+def board_ids():
+    ids = set()
+    c = _CTX.get()
+    if c is not None:
+        try:
+            return {int(x) for x in c.get("b", [])}
         except Exception:
-            pass
-
-
-_HOOK = None
-
-
-def _install_log_hook():
-    global _HOOK
-    if _HOOK is not None:
-        return
-    _HOOK = _TelethonLogHook(level=logging.INFO)
-    for name in ("telethon.client.users", "telethon.network.mtprotosender"):
-        lg = logging.getLogger(name)
-        lg.addHandler(_HOOK)
-        if lg.getEffectiveLevel() > logging.INFO:
-            lg.setLevel(logging.INFO)
-
-
-# ----------------------- reports and housekeeping -----------------------
-def _peak(ts, window):
-    best, j = 0, 0
-    for i in range(len(ts)):
-        while ts[i] - ts[j] >= window:
-            j += 1
-        best = max(best, i - j + 1)
-    return best
-
-
-def summarize_day(day):
-    """Short text report for one day (day = 'YYYY-MM-DD', EAT)."""
-    path = os.path.join(LOG_DIR, "ub_%s.jsonl" % day)
-    reqs, fails, skips = {}, {}, {}
-    edit_ts, ok_e, fail_e = [], 0, 0
-    floods, connects, pauses, stops = [], 0, 0, 0
-    with open(path, encoding="utf-8") as fh:
-        for line in fh:
-            try:
-                r = json.loads(line)
-            except ValueError:
-                continue
-            k = r.get("k")
-            if k == "req":
-                n = r.get("req", "?")
-                reqs[n] = reqs.get(n, 0) + 1
-                if not r.get("ok"):
-                    fails[n] = fails.get(n, 0) + 1
-            elif k == "edit":
-                err = r.get("err")
-                if r.get("ok"):
-                    ok_e += 1
-                    edit_ts.append(r["ts"])
-                elif err in ("blocked", "post_cap", "superseded", "dry_run"):
-                    skips[err] = skips.get(err, 0) + 1
-                else:
-                    fail_e += 1
-                    edit_ts.append(r["ts"])
-            elif k == "flood":
-                floods.append((r.get("wait_s", 0), r.get("req", "?")))
-            elif k == "connect":
-                connects += 1
-            elif k == "pause":
-                pauses += 1
-            elif k == "stop":
-                stops += 1
-    edit_ts.sort()
-    total = sum(reqs.values())
-    ed = sum(v for n, v in reqs.items() if n in EDIT_TYPES)
-    rd = sum(v for n, v in reqs.items() if n in READ_TYPES)
-    up = sum(v for n, v in reqs.items() if n in UPDATE_TYPES)
-    top = sorted(fails.items(), key=lambda kv: -kv[1])[:3]
-    skip_txt = ", ".join("%s %d" % kv for kv in sorted(skips.items()))
-    lines = [
-        "Helper daily report %s" % day,
-        "Edits: %d ok, %d failed, %d skipped%s" % (ok_e, fail_e, sum(skips.values()),
-                                                  " (%s)" % skip_txt if skip_txt else ""),
-        "Busiest: %d edits in 1 min, %d in 1 hour" % (_peak(edit_ts, 60), _peak(edit_ts, 3600)),
-        "Requests: %d (edits %d, reads %d, updates %d, other %d)" % (total, ed, rd, up,
-                                                                     total - ed - rd - up),
-        "Failed requests: %s" % (", ".join("%s x%d" % kv for kv in top) or "none"),
-        "FloodWaits: %d%s" % (len(floods), " (longest %ds on %s)" % max(floods) if floods else ""),
-        "Connections: %d, pauses: %d, stops: %d" % (connects, pauses, stops),
-    ]
-    return "\n".join(lines)
-
-
-def _cleanup_logs():
+            return ids
     try:
-        cutoff = time.time() - LOG_KEEP_DAYS * 86400
-        for name in os.listdir(LOG_DIR):
-            path = os.path.join(LOG_DIR, name)
-            if name.startswith("ub_") and name.endswith(".jsonl") and os.path.getmtime(path) < cutoff:
-                os.remove(path)
+        con = sqlite3.connect(f"file:{MAIN_DB}?mode=ro", uri=True, timeout=5)
+        try:
+            for k in ("board", "board_old"):
+                r = con.execute("SELECT v FROM settings WHERE k=?", (k,)).fetchone()
+                if r and r[0]:
+                    d = json.loads(r[0])
+                    if isinstance(d, dict) and d.get("id"):
+                        ids.add(int(d["id"]))
+        finally:
+            con.close()
+    except Exception:
+        pass
+    return ids
+
+
+# ---------------------------------------------------------------- the worker
+_last_note = {}
+
+
+_ORDER = {"fn": None, "names": {}}
+_PAUSED = {"on": False}                              # STOP / GO typed in the jobs channel
+
+
+def _alert_sender(bot):
+    """How the safety layer messages you. Stops, pauses and the kill switch ring your phone; reports stay quiet."""
+    if not bot:
+        return None
+
+    async def send(text):
+        if "HELPER_ENABLED is False" in text:
+            return
+        loud = any(w in text for w in ("STOPPED", "paused", "Kill switch", "not started", "could not"))
+        await bot.send_message(OWNER_ID, ("\u26a0\ufe0f " if loud else "") + text)
+    return send
+
+
+
+def order(chat_id, mid, delay=None):
+    """The bot calls this after it posts or edits something in a channel. Never raises."""
+    try:
+        fn = _ORDER["fn"]
+        if fn is None:
+            return
+        if isinstance(chat_id, str):
+            t = chat_id.strip()
+            if t.lstrip("-").isdigit():
+                chat_id = int(t)
+            else:
+                chat_id = _ORDER["names"].get(t.lstrip("@").lower(), chat_id)
+        if JOBS_CHANNEL and chat_id == JOBS_CHANNEL:      # the bot's own job posts must never create jobs
+            return
+        fn(chat_id, int(mid), delay)
+    except Exception:
+        log.exception("Emoji helper: could not take an order")
+
+
+async def notify(bot, key, text):
+    if not bot or time.time() - _last_note.get(key, 0) < 3600:
+        return
+    _last_note[key] = time.time()
+    try:
+        await bot.send_message(OWNER_ID, text)
     except Exception:
         pass
 
 
-def _daily_report(day):
+async def enhance(client, chat, mid, bot=None):
+    """Returns 'edited', or a short reason why it did nothing."""
+    if os.path.exists(OFF_FILE) or _PAUSED["on"]:
+        return "paused"
+    msg = await client.get_messages(chat, ids=mid)
+    if not msg or not msg.message:
+        return "no text"
+    text = msg.message
+    ents = list(msg.entities or [])
+    if text.lstrip().startswith("\U0001F504 Substitution") and not any(isinstance(e, CustomEmoji) for e in ents):
+        import ubsub
+        res = await ubsub.sub_board_edit(client, bot, chat, mid, msg)
+        if res != "no sub data":
+            return res
+    if any(isinstance(e, CustomEmoji) for e in ents):
+        return "already has emoji"
+    if text.lstrip().startswith("/"):
+        return "command"
+    if mid in board_ids():
+        return "scoreboard"
+    tbl = load_table()
+    ev = load_events()
+    if not tbl and not ev:
+        return "no Emoji.txt"
+    new_text, new_ents, changed = text, ents, False
+    if tbl:
+        if PH in text:                               # posts where the bot placed the diamonds itself
+            new_text, new_ents = apply_marks(text, ents, tbl)
+            changed = True
+        else:
+            ins = find_inserts(text, ents, tbl)
+            if ins:
+                new_text, new_ents = apply_inserts(text, ents, ins)
+                changed = True
+    if ev:                                           # card / goal / whistle / VAR / injury ... emojis
+        new_text, new_ents, ch2 = events_pass(new_text, new_ents, ev, mid)
+        changed = changed or ch2
+    if not changed:
+        return "no names"
+    peer = await client.get_input_entity(chat)
+    web = isinstance(msg.media, T.MessageMediaWebPage)
+    res = await ub_guard.ub_edit(client, EditMessageRequest(
+        peer=peer, id=mid, message=new_text, entities=new_ents,
+        reply_markup=msg.reply_markup,
+        no_webpage=None if web else True,
+        invert_media=getattr(msg, "invert_media", None) or None))
+    return "edited" if res is not None else "skipped by the safety layer"
+
+
+async def run(bot=None):
+    """Started by bot.py (FadeHost) and by helper_main.py (AletCloud). Never raises.
+    - UB_SESSION variable present  -> this is the HELPER (AletCloud): reads the jobs channel, edits posts
+    - JOBS_CHANNEL set             -> this is the BOT side (FadeHost): writes jobs, never logs in anywhere
+    - neither                      -> the old way (helper inside the bot, session file) - kept for tests"""
+    if os.environ.get("UB_SESSION", "").strip():
+        return await _run_helper()
+    if JOBS_CHANNEL:
+        return await _run_bot_side(bot)
+    return await _run_local(bot)
+
+
+async def _run_local(bot=None):
     try:
-        text = summarize_day(day)
-    except FileNotFoundError:
-        return
-    except Exception as exc:
-        text = "Helper daily report %s: could not read the log (%s)" % (day, type(exc).__name__)
-    _append(os.path.join(LOG_DIR, "daily.txt"), text.replace("\n", " | "))
-    GUARD.alert(text, key="daily")
-    _cleanup_logs()
+        if not API_ID or not API_HASH:
+            log.info("Emoji helper: API_ID / API_HASH not filled in, not started.")
+            return
+        sess = open(SESSION_FILE).read().strip() if os.path.exists(SESSION_FILE) else ""
+        if not sess:
+            log.info("Emoji helper: no %s file, not started.", SESSION_FILE)
+            return
+        client = ub_guard.GuardedClient(StringSession(sess), API_ID, API_HASH, receive_updates=False)
+        if not await ub_guard.guard_start(client, alert=_alert_sender(bot)):
+            return
+        if not await client.is_user_authorized():
+            await notify(bot, "auth", "⚠️ Emoji helper: the spare account is logged out. Run ub_login.py again "
+                                      "and upload the new ub_session.txt. Your posts stay plain until then.")
+            return
+        me = await client.get_me()
+        await client.get_dialogs()
+        global MAIN_CHAT
+        ok, titles = [], {}
+        for i, c in enumerate(CHATS):
+            try:
+                ent = await client.get_entity(c)
+                cid = utils.get_peer_id(ent)
+                ok.append(cid)
+                if getattr(ent, "username", None):
+                    _ORDER["names"][ent.username.lower()] = cid
+                titles[cid] = getattr(ent, "title", None) or str(cid)
+                if i == 0:
+                    MAIN_CHAT = cid
+            except Exception:
+                await notify(bot, f"chat{c}", f"⚠️ Emoji helper cannot see channel {c}. Is the spare account an admin there?")
+        pending = {}
+        seen = {}
+        dbg = {"n": DEBUG_FIRST}
+        words = {"edited": "✅ added the emojis", "no names": "found no names from Emoji.txt in it",
+                 "scoreboard": "skipped (scoreboard)", "command": "skipped (command)",
+                 "no text": "skipped (no text)", "flood": "Telegram asked me to slow down",
+                 "no Emoji.txt": "I cannot find Emoji.txt next to bot.py"}
+
+        async def job(chat, mid, key, delay=DEBOUNCE):
+            try:
+                await asyncio.sleep(delay)
+                pending.pop(key, None)
+                res = await enhance(client, chat, mid, bot)
+                log.info("Emoji helper: %s %s -> %s", chat, mid, res)
+                if bot and dbg["n"] > 0 and res not in ("already has emoji", "paused"):
+                    dbg["n"] -= 1
+                    try:
+                        await bot.send_message(
+                            OWNER_ID, f"🎭 Helper checked a post in {titles.get(chat, chat)}: "
+                                      f"{words.get(res, res)}.")
+                    except Exception:
+                        pass
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                name = type(e).__name__
+                if name in ("MessageIdInvalidError", "MessageNotModifiedError", "HelperBlocked"):
+                    return                    # deleted already, or nothing to change
+                log.exception("Emoji helper failed on %s %s", chat, mid)
+                await notify(bot, name, f"⚠️ Emoji helper error: {name}: {e}\nPosts stay plain meanwhile.")
+
+        def schedule(chat, mid, delay=DEBOUNCE):
+            key = (chat, mid)
+            t = pending.pop(key, None)
+            if t:
+                t.cancel()
+            pending[key] = asyncio.create_task(job(chat, mid, key, delay))
+
+        async def on_event(event):
+            if event.message and event.message.message:
+                log.info("Emoji helper: saw post %s in %s", event.message.id, event.chat_id)
+                schedule(event.chat_id, event.message.id,
+                         0.3 if event.message.message.startswith("\U0001F504 Substitution") else DEBOUNCE)
+
+        async def poller():
+            while True:
+                await asyncio.sleep(POLL_EVERY)
+                if ub_guard.GUARD.blocked():
+                    continue
+                for c in ok:
+                    try:
+                        msgs = await client.get_messages(c, limit=10)
+                    except Exception as e:
+                        log.warning("Emoji helper: could not read %s: %r", c, e)
+                        continue
+                    now = time.time()
+                    for m in msgs:
+                        if not m or not m.message:
+                            continue
+                        stamp = (m.edit_date or m.date).timestamp()
+                        if now - stamp > MAX_AGE:
+                            continue
+                        k = (c, m.id, int(stamp))
+                        if k in seen:
+                            continue
+                        seen[k] = 1
+                        if any(isinstance(e, CustomEmoji) for e in (m.entities or [])):
+                            continue
+                        schedule(c, m.id)
+                if len(seen) > 500:
+                    seen.clear()
+
+        ok_set = set(ok)
+
+        def order_fn(chat, mid, delay=None):
+            if chat not in ok_set or not mid:
+                return
+            if chat == MAIN_CHAT and mid in board_ids():      # the live scoreboard is never touched
+                return
+            schedule(chat, mid, DEBOUNCE if delay is None else delay)
+
+        _ORDER["fn"] = order_fn
+        asyncio.create_task(poller())
+        await notify(bot, "online", f"🎭 Emoji helper is online as {me.first_name}. Watching: "
+                     + (", ".join(titles[c] for c in ok) or "no channels") + ".")
+        log.info("Emoji helper online as %s", me.first_name)
+        await client.run_until_disconnected()
+        await notify(bot, "offline", "⚠️ Emoji helper went offline. Posts stay plain. Restart the bot to retry.")
+    except Exception as e:
+        log.exception("Emoji helper failed to start (your bot keeps working)")
+        await notify(bot, "start", f"⚠️ Emoji helper could not start: {type(e).__name__}: {e}")
+
+# ================================================================ SPLIT MODE: bot (FadeHost) -> jobs channel -> helper (AletCloud)
+JOB_PREFIX = "EDIT "
+RESTORE_AFTER = (15, 30, 75)       # seconds (one after the other): the bot puts the coloured sub buttons back
+JOBS_POLL_EVERY = 300              # safety net: the helper re-reads the jobs channel this often (live updates are the normal way)
+JOB_MAX_AGE = MAX_AGE
 
 
-async def _housekeeping():
-    while True:
+def _job_text(chat, mid, ctx):
+    return JOB_PREFIX + json.dumps({"c": chat, "m": mid, "x": ctx}, separators=(",", ":"))
+
+
+def _parse_job(text):
+    """'EDIT {...}' -> (chat id, message id, facts) or None."""
+    if not text or not text.startswith(JOB_PREFIX):
+        return None
+    try:
+        d = json.loads(text[len(JOB_PREFIX):])
+        return int(d["c"]), int(d["m"]), (d.get("x") or {})
+    except Exception:
+        return None
+
+
+def _make_ctx(mid):
+    """The facts the helper cannot read itself (they live in the bot's bot.db)."""
+    import ubsub
+    return {"mm": 1 if match_mode_on() else 0, "opp": goal_is_opp(mid),
+            "b": sorted(board_ids()), "s": ubsub.sub_entry(mid)}
+
+
+async def _run_bot_side(bot):
+    """FadeHost: turns every order() into one line in the jobs channel. Never logs in to anything."""
+    try:
+        if bot is None:
+            log.info("Jobs link: no bot object, nothing to do.")
+            return
+        allowed, main_id = set(), None
+        for i, c in enumerate(CHATS):
+            cid = None
+            if isinstance(c, int) or str(c).strip().lstrip("-").isdigit():
+                cid = int(c)
+            else:
+                try:
+                    ch = await bot.get_chat("@" + str(c).lstrip("@"))
+                    cid = ch.id
+                    _ORDER["names"][str(c).lstrip("@").lower()] = cid
+                except Exception as e:
+                    await notify(bot, f"name{c}", f"\u26a0\ufe0f Jobs link: the bot cannot find the channel {c} ({type(e).__name__}).")
+            if cid is not None:
+                allowed.add(cid)
+                if i == 0:
+                    main_id = cid
         try:
-            await asyncio.sleep(60)
-            GUARD.roll_day()
-            GUARD.blocked()   # notices helper.off even when nothing is being edited
-            if GUARD.burst and time.time() - GUARD.burst["last"] > MATCH_GAP_S:
-                GUARD.burst_close()
-            if GUARD.was_paused and not GUARD.stopped and time.time() >= GUARD.paused_until:
-                GUARD.was_paused = False
-                tele("resume")
-                GUARD.alert("Helper resumed after a pause (%s)." % GUARD.reason, key="resume")
-        except asyncio.CancelledError:
-            raise
+            await bot.send_message(JOBS_CHANNEL, "PING", disable_notification=True)
+        except Exception as e:
+            await notify(bot, "jobs", "\u26a0\ufe0f Jobs link: the bot cannot post in the jobs channel "
+                                      f"({type(e).__name__}). Is the bot an admin there, with 'Post messages'?")
+        pending = {}
+
+        async def restore_buttons(chat, mid):
+            import ubsub
+            for wait in RESTORE_AFTER:
+                await asyncio.sleep(wait)
+                entry = ubsub.sub_entry(mid)
+                if not entry:
+                    return
+                try:
+                    await bot.edit_message_reply_markup(chat_id=chat, message_id=mid, reply_markup=ubsub.sub_markup(entry))
+                except Exception as e:
+                    if "not modified" not in str(e).lower():
+                        log.warning("Jobs link: could not put the sub buttons back: %r", e)
+
+        async def send_job(chat, mid, delay):
+            try:
+                await asyncio.sleep(delay)
+                pending.pop((chat, mid), None)
+                ctx = _make_ctx(mid)
+                text = _job_text(chat, mid, ctx)
+                if len(text) > 3500:
+                    ctx["s"] = None
+                    text = _job_text(chat, mid, ctx)
+                await bot.send_message(JOBS_CHANNEL, text, disable_notification=True)
+                if ctx.get("s"):
+                    asyncio.create_task(restore_buttons(chat, mid))
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                log.warning("Jobs link: could not post a job: %r", e)
+                await notify(bot, "jobsend", f"\u26a0\ufe0f Jobs link: could not post a job ({type(e).__name__}: {e}). "
+                                             "Posts stay plain meanwhile.")
+
+        def order_fn(chat, mid, delay=None):
+            if chat not in allowed or not mid:
+                return
+            if mid in board_ids():                               # the live scoreboard is never touched
+                return
+            t = pending.pop((chat, mid), None)
+            if t:
+                t.cancel()
+            pending[(chat, mid)] = asyncio.get_running_loop().create_task(
+                send_job(chat, mid, DEBOUNCE if delay is None else delay))
+
+        _ORDER["fn"] = order_fn
+        log.info("Jobs link ready: orders go to channel %s (%d channels watched)", JOBS_CHANNEL, len(allowed))
+        await notify(bot, "linkready", f"\U0001F517 Jobs link is on. Orders go to channel {JOBS_CHANNEL}, watching {len(allowed)} channels.")
+    except Exception:
+        log.exception("Jobs link failed to start (your bot keeps working)")
+
+
+def _bot_api_send(token, chat_id, text):
+    """Plain Bot API call (no library). Never logs the token."""
+    try:
+        data = urllib.parse.urlencode({"chat_id": chat_id, "text": text[:3900]}).encode()
+        req = urllib.request.Request("https://api.telegram.org/bot%s/sendMessage" % token, data=data)
+        urllib.request.urlopen(req, timeout=15).read()
+        return True
+    except Exception as e:
+        log.warning("Alert bot could not send: %s", type(e).__name__)
+        return False
+
+
+class _AlertBot:
+    """Stands in for the main bot on AletCloud (the helper has no bot there).
+    Messages for you go through a tiny alert bot if ALERT_BOT_TOKEN is set, else into the jobs channel."""
+    can_edit_markup = False          # the real bot puts the coloured sub buttons back itself
+
+    def __init__(self, client, token):
+        self.client = client
+        self.token = token
+
+    async def send_message(self, chat_id, text, **kw):
+        if self.token:
+            await asyncio.get_running_loop().run_in_executor(None, _bot_api_send, self.token, OWNER_ID, text)
+        try:
+            with ub_guard.allow_while_paused():
+                await self.client.send_message(JOBS_CHANNEL, "HELPER: " + text)
         except Exception:
             pass
 
-
-_HK = None
-
-
-def set_alert(func):
-    """func(text) must send `text` to you, for example:
-    ub_guard.set_alert(lambda t: app.bot.send_message(OWNER_ID, t))"""
-    GUARD.alert_hook = func
+    async def edit_message_reply_markup(self, *a, **k):
+        return None
 
 
-def status_text():
-    """One-line status, handy for a bot command."""
-    return ("helper: %s | edits today %d/%d | reads today %d/%d | FloodWaits in 24 h: %d"
-            % (GUARD.blocked() or "working", GUARD.edits_day, MAX_EDITS_PER_DAY,
-               GUARD.reads_day, MAX_READS_PER_DAY, len(GUARD.floods)))
-
-
-async def guard_start(client, alert=None):
-    """Connect WITHOUT ever asking Telegram for a login code.
-    Returns True when the helper may work, False when it must stay off."""
-    global _HK
-    if alert is not None:
-        GUARD.alert_hook = alert
-    GUARD.client = client
-    _install_log_hook()
-    why = GUARD.blocked()
-    if why:
-        tele("start", ok=False, note=why)
-        GUARD.alert("Helper not started: " + why, key="start")
-        return False
+async def _run_helper():
+    """AletCloud: reads the jobs channel and makes the Premium-emoji edits. Never raises."""
     try:
-        await client.connect()
-        if not await client.is_user_authorized():
-            GUARD.stop("the helper is not logged in. It will not ask Telegram for a code "
-                       "from the host.")
-            return False
-    except Exception as exc:
-        tele("start", ok=False, err=type(exc).__name__)
-        GUARD.on_error(exc, "connect")
-        GUARD.alert("Helper could not connect: %s" % type(exc).__name__, key="start")
-        return False
-    if _HK is None or _HK.done():
-        _HK = asyncio.get_running_loop().create_task(_housekeeping())
-    tele("start", ok=True)
-    return True
+        sess = os.environ.get("UB_SESSION", "").strip()
+        if not API_ID or API_ID == 1234567 or not API_HASH or API_HASH == "X":
+            log.error("Helper: the variables API_ID / API_HASH are missing.")
+            return
+        if not JOBS_CHANNEL:
+            log.error("Helper: the variable JOBS_CHANNEL is missing.")
+            return
+        client = ub_guard.GuardedClient(StringSession(sess), API_ID, API_HASH)     # live updates ON, but only the jobs channel is used
+        abot = _AlertBot(client, os.environ.get("ALERT_BOT_TOKEN", "").strip())
+        if not await ub_guard.guard_start(client, alert=_alert_sender(abot)):
+            log.warning("Helper not started: %s", ub_guard.GUARD.blocked() or "see the lines above")
+            return
+        me = await client.get_me()
+        await client.get_dialogs(limit=100)
+        global MAIN_CHAT
+        ok, titles = [], {}
+        for i, c in enumerate(CHATS):
+            try:
+                ent = await client.get_entity(c)
+                cid = utils.get_peer_id(ent)
+                ok.append(cid)
+                titles[cid] = getattr(ent, "title", None) or str(cid)
+                if i == 0:
+                    MAIN_CHAT = cid
+            except Exception:
+                await notify(abot, f"chat{c}", f"\u26a0\ufe0f Emoji helper cannot see channel {c}. Is this account an admin there?")
+        try:
+            jobs_ent = await client.get_entity(JOBS_CHANNEL)
+        except Exception as e:
+            await notify(abot, "jobs", f"\u26a0\ufe0f Emoji helper cannot see the jobs channel ({type(e).__name__}). "
+                                       "Add this account to it.")
+            return
+        ok_set = set(ok)
+        pending, seen_ids = {}, set()
+        state = {"last": 0}
+        first = await client.get_messages(jobs_ent, limit=1)
+        if first:
+            state["last"] = first[0].id
+
+        async def reply(text):
+            try:
+                with ub_guard.allow_while_paused():         # STATUS / CONTINUE answer even while paused
+                    await client.send_message(jobs_ent, text)
+            except Exception:
+                pass
+
+        async def job(chat, mid, key, delay, ctx):
+            try:
+                await asyncio.sleep(delay)
+                pending.pop(key, None)
+                tok = _CTX.set(ctx)
+                try:
+                    res = await enhance(client, chat, mid, abot)
+                finally:
+                    _CTX.reset(tok)
+                if res == "skipped by the safety layer" and ub_guard.DRY_RUN:
+                    res = "DRY RUN: would have edited it"
+                log.info("Emoji helper: %s %s -> %s", titles.get(chat, chat), mid, res)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                name = type(e).__name__
+                if name in ("MessageIdInvalidError", "MessageNotModifiedError", "HelperBlocked"):
+                    return
+                log.exception("Emoji helper failed on %s %s", chat, mid)
+                await notify(abot, name, f"\u26a0\ufe0f Emoji helper error: {name}: {e}\nPosts stay plain meanwhile.")
+
+        async def command(cmd):
+            if cmd == "STOP":
+                _PAUSED["on"] = True
+                await reply("HELPER paused. Send GO to start again.")
+            elif cmd in ("GO", "CONTINUE"):
+                _PAUSED["on"] = False
+                await reply("HELPER: " + ub_guard.GUARD.resume_now() + "\n" + ub_guard.status_text())
+            elif cmd == "BOARDTEST":
+                import ubsub
+                await reply("Board test: 3 boards follow (1, 2 and 3 pairs). Screenshot them please.")
+                for pairs in ([(42, 24)], [(42, 24), (45, 17)], [(42, 24), (45, 17), (9, 13)]):
+                    text, ents = ubsub.build_board(pairs)
+                    try:
+                        await client.send_message(jobs_ent, text, formatting_entities=ents)
+                    except Exception as e:
+                        await reply("Board test failed: %s" % type(e).__name__)
+                        break
+                    await asyncio.sleep(2)
+            else:
+                await reply("HELPER online as %s. %s%s%s" % (
+                    me.first_name, "PAUSED. " if _PAUSED["on"] else "",
+                    "DRY RUN (no edits are sent). " if ub_guard.DRY_RUN else "", ub_guard.status_text()))
+
+        def take(m):
+            """One message from the jobs channel."""
+            if not m or not m.message or m.id in seen_ids:
+                return
+            seen_ids.add(m.id)
+            state["last"] = max(state["last"], m.id)
+            if len(seen_ids) > 3000:
+                seen_ids.clear()
+            text = m.message.strip()
+            if text.upper() in ("PING", "STATUS", "STOP", "GO", "CONTINUE", "BOARDTEST"):
+                asyncio.create_task(command(text.upper()))
+                return
+            parsed = _parse_job(text)
+            if not parsed:
+                return
+            chat, mid, ctx = parsed
+            try:
+                ub_guard.set_match_mode(ctx.get("mm"))           # match mode: shorter pauses
+            except Exception:
+                pass
+            if m.date and time.time() - m.date.timestamp() > JOB_MAX_AGE:
+                return
+            if chat not in ok_set:
+                return
+            try:
+                if mid in {int(x) for x in ctx.get("b", [])}:
+                    return                                       # the live scoreboard is never touched
+            except Exception:
+                pass
+            t = pending.pop((chat, mid), None)
+            if t:
+                t.cancel()
+            pending[(chat, mid)] = asyncio.create_task(job(chat, mid, (chat, mid), 0.3, ctx))
+
+        async def on_event(event):
+            take(event.message)
+
+        async def poller():
+            while True:
+                await asyncio.sleep(JOBS_POLL_EVERY)
+                why = ub_guard.GUARD.blocked()
+                if why and not why.startswith("paused"):          # while paused it still looks for CONTINUE
+                    continue
+                try:
+                    with ub_guard.allow_while_paused():
+                        msgs = await client.get_messages(jobs_ent, min_id=state["last"], limit=30)
+                except Exception as e:
+                    log.warning("Emoji helper: could not read the jobs channel: %r", e)
+                    continue
+                for m in reversed(msgs):
+                    take(m)
+
+        client.add_event_handler(on_event, events.NewMessage(chats=jobs_ent))
+        asyncio.create_task(poller())
+        await reply("HELPER online as %s. %sWatching %d channels." % (
+            me.first_name, "DRY RUN (no edits are sent). " if ub_guard.DRY_RUN else "", len(ok)))
+        log.info("Emoji helper online as %s, watching %s", me.first_name, ", ".join(titles.values()) or "nothing")
+        await client.run_until_disconnected()
+        await notify(abot, "offline", "\u26a0\ufe0f Emoji helper went offline. Posts stay plain.")
+    except Exception:
+        log.exception("Emoji helper failed to start")
